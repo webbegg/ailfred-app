@@ -29,6 +29,50 @@ fn the_morning_brief_is_built_in_on_weekdays_at_0830_and_off_until_turned_on() {
 }
 
 #[test]
+fn a_slot_whose_run_failed_for_a_passing_reason_is_due_again_at_most_twice_and_one_that_went_well_never() {
+    let mut brief = Routine::morning_brief();
+    brief.on = true;
+    let tue = day(2026, 11, 24);
+    let at = tue.days() * DAY_SECS + 8 * 3600 + 30 * 60;
+    let zone = Fixed(0);
+    let failed = |ran: i64, transient: bool| Some(LastRun { at: ran, outcome: Outcome::Failed, reason: "Connection error.".into(), tokens: 0, conversation: None, transient });
+    assert_eq!(brief.due(&zone, at), Some((tue, at)));
+    brief.take_slot(tue);
+    assert_eq!((brief.last_slot, brief.tries), (Some(tue), 1));
+    brief.last = failed(at, true);
+    assert_eq!(brief.due(&zone, at + 60), None, "a few minutes apart");
+    let again = at + schedule::RETRY_AFTER;
+    assert_eq!(brief.due(&zone, again), Some((tue, at)), "tried again");
+    brief.take_slot(tue);
+    brief.last = failed(again, true);
+    let third = again + schedule::RETRY_AFTER;
+    assert_eq!(brief.due(&zone, third), Some((tue, at)));
+    brief.take_slot(tue);
+    assert_eq!(brief.tries, 3);
+    brief.last = failed(third, true);
+    assert_eq!(brief.due(&zone, third + schedule::RETRY_AFTER), None, "two retries at most");
+
+    // A failure for good, or a run that went well, isn't tried again.
+    brief.tries = 1;
+    brief.last = failed(at, false);
+    assert_eq!(brief.due(&zone, again), None);
+    brief.last = Some(LastRun { outcome: Outcome::Ok, ..failed(at, true).unwrap() });
+    assert_eq!(brief.due(&zone, again), None, "never twice for a slot that went well");
+    // The next day's slot starts its tries again.
+    brief.take_slot(tue.plus(1));
+    assert_eq!(brief.tries, 1);
+
+    // Kept in the file.
+    brief.last = failed(at, true);
+    let mut routines = Routines::seeded();
+    routines.list[0] = brief.clone();
+    let text = routines.to_json();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!((file["routines"][0]["tries"].clone(), file["routines"][0]["last_run"]["transient"].clone()), (json!(1), json!(true)));
+    assert_eq!(Routines::parse(&text).unwrap().list[0], brief, "round trip");
+}
+
+#[test]
 fn the_briefs_instructions_keep_it_read_only_and_treat_what_it_reads_as_data() {
     let brief = MORNING_BRIEF.to_lowercase();
     for app in ["calendar", "gmail", "github", "jira"] {
@@ -51,7 +95,7 @@ fn routines_survive_their_file_with_what_this_build_doesnt_know() {
     r.on = true;
     r.budget = 50_000;
     r.last_slot = Some(day(2026, 11, 24));
-    r.last = Some(LastRun { at: 1_795_000_000, outcome: Outcome::OverBudget, reason: "spent 51000 tokens".into(), tokens: 51_000, conversation: Some("20261124-080500-abcd".into()) });
+    r.last = Some(LastRun { at: 1_795_000_000, outcome: Outcome::OverBudget, reason: "spent 51000 tokens".into(), tokens: 51_000, conversation: Some("20261124-080500-abcd".into()), transient: false });
     let text = routines.to_json();
     let file: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(file["version"], VERSION);

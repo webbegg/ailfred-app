@@ -21,7 +21,9 @@ They're kept in `routines.json` in the app's folder (`~/Library/Application Supp
 `reason`, `tokens`, `conversation`). Fields this build doesn't know, at the top, in a routine or
 in its last run, are written back as they were; a field with the wrong shape falls back to its
 default. A file that isn't JSON is moved aside (`routines.json.unreadable`) and the routines start
-as new.
+as new. A file that can't be read (its permissions, the disk) is never written over: the
+routines are held in memory only until Ailfred next starts, and Settings › Routines says so.
+Each change is numbered as it's made, and the writer drops a save older than the last it wrote.
 
 The morning brief is always there, weekdays at 08:30, **off** until the user turns it on: nothing
 runs before that. Up to two routines of the user's can be added (New routine) and deleted; the
@@ -31,7 +33,8 @@ brief can be edited but not deleted. Three in all keep Settings inside its 700 p
 
 A routine runs once per **slot**: one day's time. The timer thread wakes for the next run, at
 least every minute, and when the Mac wakes from sleep (`NSWorkspaceDidWakeNotification`); each
-change in Settings wakes it too.
+change in Settings wakes it too. After a wake nothing starts for a minute (`schedule::SETTLE`),
+so a slot slept through doesn't run before the network is back.
 
 - **Time zone.** The Mac's, through the C library (`localtime_r`'s offset at each instant), so
   the rules of daylight saving time are the system's.
@@ -42,8 +45,14 @@ change in Settings wakes it too.
   launch if it's less than 3 hours late and the routine hasn't run that day at all (a Run now
   counts). Only the latest slot is caught up. On time (within 2 minutes), it runs even after a
   Run now earlier that day; a Run now after its time counts as its run.
-- **Never twice.** The slot's day is written (`last_slot`) before the run starts, so quitting
-  mid-run doesn't run it again.
+- **Never twice.** The slot's day is written (`last_slot`, with `tries`) before the run starts,
+  so quitting mid-run doesn't run it again.
+- **Tried again.** A run that failed for a passing reason (pi couldn't start or ended before
+  saying whether the guard loaded, the guard's answer took over 2 minutes, a connection or
+  network error; `last_run.transient`) is tried up to twice more, 5 minutes after the last try,
+  while the slot is within its 3 hours. Not one over budget, timed out, without the guard or
+  failed otherwise; never one that went well.
+- **The clock set back.** A `last_slot` or last run in the future is unknown: it blocks nothing.
 - **Connected apps off:** nothing runs (a routine has nothing to read), and Settings says so.
 
 ## The read-only run
@@ -54,8 +63,13 @@ Each run is a pi of its own, never the chat's, started from the same isolated la
 ```sh
 pi --mode rpc --no-session --session-dir <data>/sessions/routines \
    --model claude-haiku-5-5 --tools 'mcp__composio__*' --no-skills --no-context-files \
-   --append-system-prompt "<the routine note>"
+   --thinking off --append-system-prompt "<the routine note>"
 ```
+
+`--thinking off`: the copied settings' default level (often high) would spend the budget on
+thinking. pi starts in a process group of its own (`spawn::spawn_grouped`), so the MCP servers
+it starts are stopped with it; the chat's pi isn't (in a group of its own it would outlive
+Ailfred stopped with Ctrl+C in a terminal).
 
 with `AILFRED_CONNECTIONS=readonly`, the layout's folders and HOME (`PI_CODING_AGENT_DIR`,
 `XDG_*`), the user's login `PATH`, the inherited `PI_*` variables and the old computer-control
@@ -82,15 +96,24 @@ package Ailfred's pi doesn't load, so it isn't passed).
 
 pi's usage is counted as it streams: each assistant message's usage is cumulative while it
 streams (`message_update`'s `usage`) and final at its end (`message_end`); input, output and cache
-reads and writes all count (`totalTokens`). Once a run's total passes its budget, or it has run
-10 minutes, pi gets SIGTERM at once (SIGKILL 5 s later if it's still there). The run ends:
+reads and writes all count (`totalTokens`). Nested usage counts too: pi's tool results carry the
+model work a tool did itself (`ToolResultMessage.usage`, pi's `message-types.md`; Composio's
+tools report none today), and a compaction's is in `compaction_end`. As pi may not report usage
+while streaming, the model's text is capped too: 1 MiB (text, thinking and tool-call arguments;
+`run::OUTPUT_CAP`), over which the run is over budget.
+
+Once a run's total passes its budget or its cap, or it has run 10 minutes, pi gets its `abort`
+command (its stdin still open) and half a second to answer, then SIGTERM to its process group,
+SIGKILL 5 s later if it's still there, and SIGKILL to what's left of the group once it's gone.
+Quitting Ailfred stops a run going the same way, each step 300 ms, and waits a second at most;
+a run whose handle is dropped (`run::Run`) is stopped so too. The run ends:
 
 | Outcome | When |
 |---|---|
 | done (`ok`) | pi's run settled without an error |
 | over budget | it spent more than its budget |
 | timed out | it ran past 10 minutes |
-| failed | no instructions, the connected apps off, pi missing, the guard not confirmed, pi's error, or pi ending mid-run; the reason says which |
+| failed | no instructions, the connected apps off, pi missing, the guard not confirmed (or not answered within 2 minutes), pi's error, pi ending mid-run, or Ailfred quitting; the reason says which |
 
 Settings shows each routine's next run and its last one: when, the outcome and the tokens.
 

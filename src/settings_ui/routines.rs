@@ -174,6 +174,9 @@ pub(super) fn section(s: &SettingsUi, k: &Kit, title: El) -> El {
         head = head.child(Button::new("New routine").control_size(ControlSize::Small).on_press(|s: &mut SettingsUi| s.add_routine()).build(k));
     }
     let mut section = col().key("routines").gap(6.0).child(head);
+    if let Some(problem) = s.routines.problem() {
+        section = section.child(text(problem).key("routines-problem").wrap().font(k.ty.small).color(k.c.text_weak));
+    }
     if !s.connected_apps {
         section = section.child(text(OFF).key("routines-off").wrap().font(k.ty.small).color(k.c.text_weak));
     }

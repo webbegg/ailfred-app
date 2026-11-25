@@ -2,6 +2,8 @@
 //! assistant message's usage is cumulative while it streams (`message_update`'s `usage`) and
 //! final at its end (`message_end`'s `message.usage`); the run's total is the finished ones'
 //! plus the one streaming. Input, output and cache reads and writes all count (`totalTokens`).
+//! The model work a tool does itself (a tool result's `usage`, pi's `message-types.md`) and a
+//! compaction's (`compaction_end`'s `result.usage`) count too.
 
 use serde_json::Value;
 
@@ -28,6 +30,10 @@ impl Tokens {
                 self.done += total;
                 self.current = 0;
             }
+            // A tool's own model work (`ToolResultMessage.usage`): its `tool_execution_end`
+            // carries the same, so only the message counts.
+            Some("message_end") if record["message"]["role"] == "toolResult" => self.done += total_of(&record["message"]["usage"]).unwrap_or(0),
+            Some("compaction_end") => self.done += total_of(&record["result"]["usage"]).unwrap_or(0),
             _ => {}
         }
     }
@@ -69,15 +75,29 @@ mod tests {
         assert_eq!(t.total(), 150, "cumulative while it streams, not added up");
         t.record(&end("assistant", json!({"totalTokens": 160})));
         assert_eq!(t.total(), 160, "the final count replaces the streaming one");
-        t.record(&end("toolResult", json!({"totalTokens": 999})));
-        t.record(&end("user", json!({})));
-        assert_eq!(t.total(), 160, "only the model's responses spend");
+        t.record(&end("toolResult", json!(null)));
+        t.record(&end("user", json!({"totalTokens": 5})));
+        assert_eq!(t.total(), 160, "a tool without model work, or the user's message, spends nothing");
         t.record(&update(40));
         assert_eq!(t.total(), 200);
         t.record(&end("assistant", json!({"input": 30, "output": 5, "cacheRead": 10, "cacheWrite": 5})));
         assert_eq!(t.total(), 210, "without totalTokens, its parts");
         t.record(&json!({"type": "agent_settled"}));
         assert_eq!(t.total(), 210);
+    }
+
+    #[test]
+    fn a_tools_nested_model_work_and_a_compaction_spend_too() {
+        let mut t = Tokens::default();
+        t.record(&end("assistant", json!({"totalTokens": 100})));
+        // A tool result's usage is the model work the tool did itself (a subagent, say).
+        t.record(&end("toolResult", json!({"totalTokens": 900})));
+        assert_eq!(t.total(), 1000);
+        // The same work is in the tool's own end: not counted twice.
+        t.record(&json!({"type": "tool_execution_end", "toolCallId": "c1", "toolName": "x", "result": {"content": [], "usage": {"totalTokens": 900}}, "isError": false}));
+        assert_eq!(t.total(), 1000);
+        t.record(&json!({"type": "compaction_end", "reason": "threshold", "result": {"summary": "…", "usage": {"totalTokens": 50}}, "aborted": false}));
+        assert_eq!(t.total(), 1050, "compacting is the model's work too");
     }
 
     #[test]

@@ -1056,7 +1056,7 @@ impl Host {
         std::thread::spawn(move || {
             let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
             let at = history::now_secs() as i64;
-            let finished = routines::execute(&routine, &pi_data(&home), &home, at);
+            let finished = routines::execute(&shared, &routine, &pi_data(&home), &home, at);
             eprintln!("Ailfred: routine {} ended: {} ({} tokens) {}", routine.id, finished.outcome.label(), finished.tokens, finished.reason);
             handle.update(move |host, _| host.routine_finished(routine, at, by_hand, finished));
         });
@@ -1075,7 +1075,7 @@ impl Host {
         if let Some(writer) = &self.writer {
             writer.save(routines::delivery(&routine, &finished, at, by_hand, &zone, id.clone()));
         }
-        let last = LastRun { at, outcome: finished.outcome, reason: finished.reason.clone(), tokens: finished.tokens, conversation: Some(id.clone()) };
+        let last = LastRun { at, outcome: finished.outcome, reason: finished.reason.clone(), tokens: finished.tokens, conversation: Some(id.clone()), transient: finished.transient };
         shared.update(|routines| {
             if let Some(kept) = routines.get_mut(&routine.id) {
                 kept.last = Some(last);
@@ -1320,6 +1320,12 @@ impl Host {
             Action::Quit => {
                 // Its discovery file goes with it.
                 self.server = None;
+                // A routine's pi doesn't go on, unbudgeted, without Ailfred (a second at most).
+                if let Some(routines) = &self.routines
+                    && !routines.stop_runs(routines::QUIT_WAIT)
+                {
+                    eprintln!("Ailfred: a routine's pi didn't stop in time");
+                }
                 // What's queued to be saved is written first (a moment at most).
                 if let Some(writer) = &self.writer {
                     writer.flush(Duration::from_secs(2));
@@ -1657,7 +1663,7 @@ fn main() {
                 }
             });
             let woken = routines.clone();
-            routines::wake::observe(move || woken.poke());
+            routines::wake::observe(move || woken.woke(history::now_secs() as i64));
         });
         // Off the UI thread: both talk to system services.
         std::thread::spawn(move || {

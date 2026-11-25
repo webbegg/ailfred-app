@@ -25,6 +25,8 @@ unsafe extern "C" {
 pub struct Process {
     pid: libc::pid_t,
     status: Option<ExitStatus>,
+    /// It leads a process group of its own ([`spawn_grouped`]): signals go to the group.
+    group: bool,
 }
 
 /// The child and its piped stdio (ours ends: write to `stdin`, read the others).
@@ -49,7 +51,26 @@ impl Process {
         self.wait_with(0)?.ok_or_else(|| io::Error::other("waitpid gave no status"))
     }
 
-    /// SIGKILL, unless it's already reaped (so its id can't have been reused).
+    /// Whether it ended, leaving it unreaped (`WNOWAIT`): its id, and its group's, stay taken
+    /// until [`Process::wait`], so its group can still be signalled.
+    pub fn ended(&mut self) -> io::Result<bool> {
+        if self.status.is_some() {
+            return Ok(true);
+        }
+        loop {
+            // SAFETY: `info` is plain data the call fills in; `pid` is our unreaped child.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            match unsafe { libc::waitid(libc::P_PID, self.pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } {
+                -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
+                -1 => return Err(io::Error::last_os_error()),
+                // SAFETY: filled in by `waitid`; zero while it's still running.
+                _ => return Ok(unsafe { info.si_pid() } != 0),
+            }
+        }
+    }
+
+    /// SIGKILL, unless it's already reaped (so its id can't have been reused). A group leader's
+    /// whole group gets it.
     pub fn kill(&mut self) -> io::Result<()> {
         self.signal(libc::SIGKILL)
     }
@@ -63,8 +84,9 @@ impl Process {
         if self.status.is_some() {
             return Ok(());
         }
-        // SAFETY: an unreaped child of ours.
-        if unsafe { libc::kill(self.pid, signal) } == -1 {
+        // SAFETY: an unreaped child of ours, or the group it leads (taken while it's unreaped).
+        let sent = unsafe { if self.group { libc::killpg(self.pid, signal) } else { libc::kill(self.pid, signal) } };
+        if sent == -1 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -149,6 +171,18 @@ impl Drop for FileActions {
 
 /// Starts `command` (its program, arguments, environment changes and folder) disclaimed.
 pub fn spawn(command: &Command) -> io::Result<Spawned> {
+    spawn_with(command, false)
+}
+
+/// [`spawn`], the child leading a process group of its own, so what it starts (a routine's pi's
+/// MCP servers) goes down with it: [`Process::terminate`] and [`Process::kill`] signal the
+/// group. Not the chat's pi: one in a group of its own would outlive Ailfred stopped from its
+/// terminal (Ctrl+C reaches the foreground group only).
+pub fn spawn_grouped(command: &Command) -> io::Result<Spawned> {
+    spawn_with(command, true)
+}
+
+fn spawn_with(command: &Command, group: bool) -> io::Result<Spawned> {
     let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     for (key, value) in command.get_envs() {
         match value {
@@ -191,7 +225,12 @@ pub fn spawn(command: &Command) -> io::Result<Spawned> {
         check(libc::posix_spawnattr_init(&mut attributes.0))?;
         // Only stdin, stdout and stderr reach the child, with every signal at its default and
         // none blocked (Rust ignores SIGPIPE in its own process).
-        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT | libc::POSIX_SPAWN_SETSIGDEF | libc::POSIX_SPAWN_SETSIGMASK;
+        let mut flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT | libc::POSIX_SPAWN_SETSIGDEF | libc::POSIX_SPAWN_SETSIGMASK;
+        if group {
+            // A group of its own, its id the child's.
+            flags |= libc::POSIX_SPAWN_SETPGROUP;
+            check(libc::posix_spawnattr_setpgroup(&mut attributes.0, 0))?;
+        }
         check(libc::posix_spawnattr_setflags(&mut attributes.0, flags as libc::c_short))?;
         let mut all: libc::sigset_t = std::mem::zeroed();
         libc::sigfillset(&mut all);
@@ -205,11 +244,11 @@ pub fn spawn(command: &Command) -> io::Result<Spawned> {
         pid
     };
     drop((stdin_read, stdout_write, stderr_write));
-    Ok(Spawned { process: Process { pid, status: None }, stdin: stdin_write.into(), stdout: stdout_read.into(), stderr: stderr_read.into() })
+    Ok(Spawned { process: Process { pid, status: None, group }, stdin: stdin_write.into(), stdout: stdout_read.into(), stderr: stderr_read.into() })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
 
     use super::*;
@@ -275,6 +314,50 @@ mod tests {
         unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
         let (out, _) = output(spawn(&sh(&format!("if [ -e /dev/fd/{fd} ]; then echo open; else echo closed; fi"))).unwrap());
         assert_eq!(out, "closed\n");
+    }
+
+    /// Whether process `pid` is still there (a zombie counts as gone).
+    pub(crate) fn alive(pid: u32) -> bool {
+        let out = Command::new("/bin/ps").args(["-o", "stat=", "-p", &pid.to_string()]).output().unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        !stat.is_empty() && !stat.starts_with('Z')
+    }
+
+    /// Waits up to 2 s for `pid` to be gone.
+    pub(crate) fn gone(pid: u32) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while alive(pid) {
+            if std::time::Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+
+    #[test]
+    fn a_grouped_child_leads_its_own_group_and_takes_what_it_started_down_with_it() {
+        let mut spawned = spawn_grouped(&sh("sleep 30 & echo $!; wait")).expect("spawned");
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(&mut spawned.stdout), &mut line).unwrap();
+        let grandchild: u32 = line.trim().parse().unwrap();
+        let leader = spawned.process.id();
+        assert_eq!(unsafe { libc::getpgid(leader as libc::pid_t) }, leader as libc::pid_t, "a group of its own");
+        assert_ne!(unsafe { libc::getpgid(0) }, leader as libc::pid_t, "not ours");
+        assert!(!spawned.process.ended().unwrap());
+        spawned.process.terminate().unwrap();
+        assert!(gone(grandchild), "what it started went too");
+        while !spawned.process.ended().unwrap() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(spawned.process.ended().unwrap(), "still ended: not reaped by asking");
+        assert!(!spawned.process.wait().unwrap().success());
+
+        // A plain spawn shares our group.
+        let mut plain = spawn(&sh("sleep 30")).unwrap();
+        assert_eq!(unsafe { libc::getpgid(plain.process.id() as libc::pid_t) }, unsafe { libc::getpgid(0) });
+        plain.process.kill().unwrap();
+        plain.process.wait().unwrap();
     }
 
     #[test]

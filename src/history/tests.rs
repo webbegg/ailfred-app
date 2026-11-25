@@ -62,6 +62,11 @@ fn a_routines_conversation_keeps_its_routine_and_recent_marks_it() {
     assert_eq!(loaded.routine.as_deref(), Some("morning-brief"));
     let labels: Vec<String> = scan(&dir).into_iter().map(|e| e.label).collect();
     assert_eq!(labels, [format!("{ROUTINE_MARK}Morning brief — Wed 25 Nov"), "hi".to_owned()]);
+    // A title of the user's can't pass for a routine's.
+    let fake = Saved { title: Some(format!("{ROUTINE_MARK}Morning brief — Wed 25 Nov")), ..saved("20261125-090000-0002", 3, &["hi"]) };
+    assert_eq!(entry_of("20261125-090000-0002", &fake).unwrap().label, "Morning brief — Wed 25 Nov", "its mark is left out");
+    let first = saved("20261125-090000-0003", 3, &["◷◷ ◷ hi"]);
+    assert_eq!(entry_of("20261125-090000-0003", &first).unwrap().label, "hi");
     // A conversation of the user's says nothing about routines in its file.
     let text = std::fs::read_to_string(dir.join("20261125-090000-0001.json")).unwrap();
     assert!(!text.contains("routine"), "{text}");

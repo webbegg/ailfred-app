@@ -51,6 +51,8 @@ pub const RECENT: usize = 10;
 const LABEL_CHARS: usize = 40;
 /// What Recent shows before a routine's conversation.
 pub const ROUTINE_MARK: &str = "◷ ";
+/// [`ROUTINE_MARK`]'s sign.
+const ROUTINE_MARK_CHAR: char = '◷';
 /// What a conversation without text (only a capture) is called.
 const LABEL_CAPTURE: &str = "Screenshot";
 /// What earlier saves put under a reply that was streaming when Ailfred quit (it's
@@ -181,7 +183,12 @@ pub struct Entry {
 /// The entry for a saved conversation; None if it has no message (nothing to show or restore).
 pub fn entry_of(id: &str, saved: &Saved) -> Option<Entry> {
     let first = saved.messages.first()?;
-    let mut label = label(saved.title.as_deref(), &first.text);
+    // The mark says the file names a routine: a title or message of the user's that starts with
+    // it loses it, so it can't pass for one.
+    let mut label = label(saved.title.as_deref(), &first.text).trim_start_matches(|c: char| c == ROUTINE_MARK_CHAR || c.is_whitespace()).to_owned();
+    if label.is_empty() {
+        label = LABEL_CAPTURE.into();
+    }
     if saved.routine.is_some() {
         label.insert_str(0, ROUTINE_MARK);
     }

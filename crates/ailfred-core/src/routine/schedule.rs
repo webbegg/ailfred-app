@@ -11,6 +11,10 @@ pub const CATCH_UP: i64 = 3 * 3600;
 /// A slot run this soon after its time is on time; later, it's caught up, and only if the
 /// routine hasn't run that day at all.
 pub const ON_TIME: i64 = 120;
+/// How many more times a slot is tried after its run failed for a passing reason.
+pub const RETRIES: u32 = 2;
+/// How long after a failed try the next one starts.
+pub const RETRY_AFTER: i64 = 5 * 60;
 
 /// A day on the calendar (proleptic Gregorian).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -221,6 +225,18 @@ impl Schedule {
     /// the routine since its time (`last_run`); caught up (more than [`ON_TIME`] late), only if
     /// the routine didn't run that day at all. Its day and instant.
     pub fn due(&self, zone: &dyn Zone, now: i64, last_slot: Option<Day>, last_run: Option<i64>) -> Option<(Day, i64)> {
+        let (last_slot, last_run) = known(zone, now, last_slot, last_run);
+        // The latest slot that came: it, or none (an older one isn't caught up).
+        let (day, at) = self.latest(zone, now)?;
+        let fresh = now < at + CATCH_UP && last_slot.is_none_or(|s| s < day) && last_run.is_none_or(|r| r < at);
+        let late = now - at > ON_TIME;
+        let ran_that_day = last_run.is_some_and(|r| local(zone, r).0 == day);
+        (fresh && !(late && ran_that_day)).then_some((day, at))
+    }
+
+    /// The latest slot that came by `now`, less than [`CATCH_UP`] of local days back: its day
+    /// and instant.
+    fn latest(&self, zone: &dyn Zone, now: i64) -> Option<(Day, i64)> {
         let (today, _) = local(zone, now);
         let (first, _) = local(zone, now - CATCH_UP);
         let mut day = today;
@@ -228,16 +244,24 @@ impl Schedule {
             if self.days.has(day.weekday()) {
                 let at = slot_at(zone, day, self.minute);
                 if at <= now {
-                    // The latest slot that came: it, or none (an older one isn't caught up).
-                    let fresh = now < at + CATCH_UP && last_slot.is_none_or(|s| s < day) && last_run.is_none_or(|r| r < at);
-                    let late = now - at > ON_TIME;
-                    let ran_that_day = last_run.is_some_and(|r| local(zone, r).0 == day);
-                    return (fresh && !(late && ran_that_day)).then_some((day, at));
+                    return Some((day, at));
                 }
             }
             day = day.plus(-1);
         }
         None
+    }
+
+    /// The slot to try again at `now`, if one is: the latest slot, still within [`CATCH_UP`],
+    /// already tried (`last_slot`) fewer than 1 + [`RETRIES`] times (`tries`), its last try
+    /// started at `failed` (since the slot came) and failed for a passing reason
+    /// (`run::transient`), at least [`RETRY_AFTER`] ago. A slot whose run went well, or failed
+    /// for good, has no `failed` and isn't tried again. Its day and instant.
+    pub fn retry(&self, zone: &dyn Zone, now: i64, last_slot: Option<Day>, tries: u32, failed: Option<i64>) -> Option<(Day, i64)> {
+        let (last_slot, failed) = known(zone, now, last_slot, failed);
+        let (day, at) = self.latest(zone, now)?;
+        let again = now < at + CATCH_UP && last_slot == Some(day) && tries <= RETRIES && failed.is_some_and(|ran| ran >= at && now >= ran + RETRY_AFTER);
+        again.then_some((day, at))
     }
 
     /// When it runs next: `now`, if a slot is due; else the next slot to come (within a week).
@@ -246,9 +270,25 @@ impl Schedule {
         if self.due(zone, now, last_slot, last_run).is_some() {
             return Some(now);
         }
+        let (last_slot, _) = known(zone, now, last_slot, last_run);
         let (today, _) = local(zone, now);
         (0..=8).map(|n| today.plus(n)).filter(|day| self.days.has(day.weekday()) && last_slot.is_none_or(|s| s < *day)).map(|day| slot_at(zone, day, self.minute)).find(|&at| at > now)
     }
+}
+
+/// How long after the Mac wakes nothing runs: its network comes back first.
+pub const SETTLE: i64 = 60;
+
+/// Whether a slot that came waits at `now` for the network, the Mac having woken at `woke`.
+pub fn settling(woke: Option<i64>, now: i64) -> bool {
+    woke.is_some_and(|woke| (woke..woke + SETTLE).contains(&now))
+}
+
+/// The last slot run and the last run's start as the schedule may trust them at `now`: one in
+/// the future (the clock was ahead, then set back) is unknown, so it blocks nothing.
+fn known(zone: &dyn Zone, now: i64, last_slot: Option<Day>, last_run: Option<i64>) -> (Option<Day>, Option<i64>) {
+    let (today, _) = local(zone, now);
+    (last_slot.filter(|s| *s <= today), last_run.filter(|r| *r <= now))
 }
 
 /// Instant `utc` in local time, for people: "Tue 25 Nov 08:30".
@@ -395,6 +435,50 @@ mod tests {
         let slot = utc(tue, 22, 30);
         assert_eq!(late.due(&Berlin, utc(wed, 0, 15), None, None), Some((tue, slot)), "yesterday's, past midnight");
         assert_eq!(late.due(&Berlin, utc(wed, 0, 15), Some(tue), Some(slot)), None);
+    }
+
+    #[test]
+    fn a_last_slot_or_run_in_the_future_after_the_clock_went_back_doesnt_block_runs() {
+        let tue = day(2026, 11, 24);
+        let at = utc(tue, 7, 30);
+        // The clock was a week ahead when it last ran, then set right.
+        let ahead = Some(day(2026, 12, 1));
+        assert_eq!(BRIEF.due(&Berlin, at, ahead, Some(at + 7 * DAY_SECS)), Some((tue, at)), "treated as unknown");
+        assert_eq!(BRIEF.next(&Berlin, at - 3600, ahead, Some(at + 7 * DAY_SECS)), Some(at), "today's slot, not the one after the future day");
+    }
+
+    #[test]
+    fn a_slot_that_failed_for_a_passing_reason_is_tried_twice_more_a_few_minutes_apart_within_catch_up() {
+        let tue = day(2026, 11, 24);
+        let at = utc(tue, 7, 30);
+        let failed = |ran: i64| Some(ran);
+        // The first try failed (no network on wake): again once RETRY_AFTER has passed.
+        assert_eq!(BRIEF.retry(&Berlin, at + 60, Some(tue), 1, failed(at)), None, "not at once");
+        assert_eq!(BRIEF.retry(&Berlin, at + RETRY_AFTER, Some(tue), 1, failed(at)), Some((tue, at)));
+        assert_eq!(BRIEF.retry(&Berlin, at + 2 * RETRY_AFTER, Some(tue), 2, failed(at + RETRY_AFTER)), Some((tue, at)), "the second retry");
+        assert_eq!(BRIEF.retry(&Berlin, at + 3 * RETRY_AFTER, Some(tue), 3, failed(at + 2 * RETRY_AFTER)), None, "two retries at most");
+        // Never past the catch-up window, never for an earlier slot, never without a failed try.
+        assert_eq!(BRIEF.retry(&Berlin, at + CATCH_UP, Some(tue), 1, failed(at + CATCH_UP - RETRY_AFTER)), None);
+        assert_eq!(BRIEF.retry(&Berlin, at + RETRY_AFTER, Some(tue), 1, failed(at - DAY_SECS)), None, "yesterday's failure");
+        assert_eq!(BRIEF.retry(&Berlin, at + RETRY_AFTER, Some(tue), 1, None), None, "it went well, or failed for good");
+        assert_eq!(BRIEF.retry(&Berlin, at + RETRY_AFTER, Some(day(2026, 11, 23)), 1, failed(at)), None, "this slot wasn't tried");
+        // Which failures pass: pi didn't start, the network, the guard's answer late; not the budget, the clock or the model.
+        for passing in ["pi couldn't start: Resource temporarily unavailable", "Connection error.", "fetch failed", "getaddrinfo ENOTFOUND api.anthropic.com", "read ECONNRESET"] {
+            assert!(super::super::run::transient(passing), "{passing}");
+        }
+        for lasting in ["overloaded", "The model refused.", "It spent 5 tokens, over its budget of 1, and was stopped.", "invalid x-api-key"] {
+            assert!(!super::super::run::transient(lasting), "{lasting}");
+        }
+    }
+
+    #[test]
+    fn after_the_mac_wakes_catch_up_waits_for_the_network_to_settle() {
+        let woke = 1_000_000;
+        assert!(settling(Some(woke), woke));
+        assert!(settling(Some(woke), woke + SETTLE - 1));
+        assert!(!settling(Some(woke), woke + SETTLE));
+        assert!(!settling(None, woke), "no wake: nothing to wait for");
+        assert!(!settling(Some(woke + 3600), woke), "a wake in the future (the clock went back) holds nothing");
     }
 
     #[test]

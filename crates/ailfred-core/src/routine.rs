@@ -72,6 +72,8 @@ pub struct LastRun {
     pub tokens: u64,
     /// The conversation its result was saved as.
     pub conversation: Option<String>,
+    /// It failed for a passing reason (`run::transient`): its slot may be tried again.
+    pub transient: bool,
 }
 
 /// One routine.
@@ -90,8 +92,10 @@ pub struct Routine {
     pub budget: u64,
     /// Ailfred's own (the morning brief): it can't be deleted.
     pub builtin: bool,
-    /// The day of the last slot run: a slot runs once.
+    /// The day of the last slot run: a slot runs once, or tried again after a passing failure.
     pub last_slot: Option<Day>,
+    /// How many times that slot was tried.
+    pub tries: u32,
     pub last: Option<LastRun>,
     /// What this build doesn't know of it, written back as it was.
     extra: Map<String, Value>,
@@ -124,6 +128,7 @@ impl Routine {
             budget: DEFAULT_BUDGET,
             builtin: false,
             last_slot: None,
+            tries: 0,
             last: None,
             extra: Map::new(),
             last_extra: None,
@@ -138,13 +143,27 @@ impl Routine {
         }
     }
 
-    /// The slot due at `now`, if it's on and one is ([`Schedule::due`]).
+    /// The slot due at `now`, if it's on and one is ([`Schedule::due`]), or one to try again
+    /// after its run failed for a passing reason ([`Schedule::retry`]).
     pub fn due(&self, zone: &dyn Zone, now: i64) -> Option<(Day, i64)> {
-        self.on.then(|| self.schedule.due(zone, now, self.last_slot, self.last.as_ref().map(|l| l.at))).flatten()
+        if !self.on {
+            return None;
+        }
+        let failed = self.last.as_ref().filter(|l| l.outcome == Outcome::Failed && l.transient).map(|l| l.at);
+        self.schedule.due(zone, now, self.last_slot, self.last.as_ref().map(|l| l.at)).or_else(|| self.schedule.retry(zone, now, self.last_slot, self.tries, failed))
+    }
+
+    /// Slot `day` is taken, before its run starts: it isn't started again, but for a retry.
+    pub fn take_slot(&mut self, day: Day) {
+        self.tries = if self.last_slot == Some(day) { self.tries.saturating_add(1) } else { 1 };
+        self.last_slot = Some(day);
     }
 
     /// When it runs next, if it's on ([`Schedule::next`]).
     pub fn next(&self, zone: &dyn Zone, now: i64) -> Option<i64> {
+        if self.due(zone, now).is_some() {
+            return Some(now);
+        }
         self.on.then(|| self.schedule.next(zone, now, self.last_slot, self.last.as_ref().map(|l| l.at))).flatten()
     }
 
@@ -176,6 +195,7 @@ impl Routine {
             routine.budget = budget;
         }
         routine.last_slot = text("last_slot").as_deref().and_then(Day::parse);
+        routine.tries = fields.get("tries").and_then(Value::as_u64).map_or(0, |n| n.min(u64::from(u32::MAX)) as u32);
         routine.last = fields.get("last_run").and_then(last_run);
         routine.extra = fields.iter().filter(|(k, _)| !KNOWN.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
         // Kept as it was, should a newer build have more of it.
@@ -199,6 +219,7 @@ impl Routine {
         out.insert("instructions".into(), json!(self.instructions));
         if let Some(day) = self.last_slot {
             out.insert("last_slot".into(), json!(day.to_string()));
+            out.insert("tries".into(), json!(self.tries));
         }
         if let Some(run) = &self.last {
             // What a newer build kept in it stays, unless this is another run.
@@ -210,6 +231,7 @@ impl Routine {
             fields.insert("outcome".into(), json!(run.outcome.as_str()));
             fields.insert("reason".into(), json!(run.reason));
             fields.insert("tokens".into(), json!(run.tokens));
+            fields.insert("transient".into(), json!(run.transient));
             match &run.conversation {
                 Some(id) => fields.insert("conversation".into(), json!(id)),
                 None => fields.remove("conversation"),
@@ -221,9 +243,9 @@ impl Routine {
 }
 
 /// A routine's fields this build reads; the rest are kept as they were.
-const KNOWN: [&str; 11] = ["id", "name", "builtin", "on", "time", "days", "model", "budget", "instructions", "last_slot", "last_run"];
+const KNOWN: [&str; 12] = ["id", "name", "builtin", "on", "time", "days", "model", "budget", "instructions", "last_slot", "tries", "last_run"];
 /// A last run's fields this build reads.
-const LAST_RUN_KNOWN: [&str; 5] = ["at", "outcome", "reason", "tokens", "conversation"];
+const LAST_RUN_KNOWN: [&str; 6] = ["at", "outcome", "reason", "tokens", "conversation", "transient"];
 
 /// A last run from its file's object; None if its time or outcome can't be read.
 fn last_run(value: &Value) -> Option<LastRun> {
@@ -233,6 +255,7 @@ fn last_run(value: &Value) -> Option<LastRun> {
         reason: value.get("reason").and_then(Value::as_str).unwrap_or_default().to_owned(),
         tokens: value.get("tokens").and_then(Value::as_u64).unwrap_or(0),
         conversation: value.get("conversation").and_then(Value::as_str).map(str::to_owned),
+        transient: value.get("transient").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 

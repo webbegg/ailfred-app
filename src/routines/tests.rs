@@ -52,26 +52,100 @@ fn routines_are_kept_in_their_file_and_one_that_isnt_json_is_moved_aside_not_los
 }
 
 #[test]
+fn an_older_save_reaching_the_file_after_a_newer_one_is_dropped() {
+    let dir = scratch("save-order");
+    let path = dir.join(FILE);
+    let shared = Shared::open(path.clone());
+    // Two changes, from two threads say; the first one's save reaches the file last.
+    shared.update(|r| r.get_mut(BRIEF_ID).unwrap().on = true);
+    shared.update(|r| r.get_mut(BRIEF_ID).unwrap().budget = 7);
+    let newer = shared.get();
+    shared.inner.saves.as_ref().unwrap().send(Save::Text(1, brief_on().to_json())).unwrap();
+    assert!(shared.flush(Duration::from_secs(5)));
+    assert_eq!(Routines::parse(&std::fs::read_to_string(&path).unwrap()).as_ref(), Some(&newer), "the newer change stays");
+    // Each change's save is numbered as it's made.
+    shared.update(|r| r.get_mut(BRIEF_ID).unwrap().budget = 9);
+    assert!(shared.flush(Duration::from_secs(5)));
+    assert_eq!(Routines::parse(&std::fs::read_to_string(&path).unwrap()).unwrap().get(BRIEF_ID).unwrap().budget, 9, "numbered after the ones before");
+}
+
+#[test]
+fn quitting_stops_every_run_going_within_a_second_and_none_starts_after() {
+    let requirement = ailfred_core::pi::Requirement { command: "guard".into(), paths: vec!["/g.js".into()], refusal: String::new() };
+    let limits = Limits { budget: 1000, output: run::OUTPUT_CAP, time: Duration::from_secs(30), guard: Duration::from_secs(30), grace: Duration::from_secs(5) };
+    let deaf = || {
+        let mut sh = std::process::Command::new("/bin/sh");
+        sh.arg("-c").arg("trap '' TERM; while :; do sleep 0.05; done");
+        sh
+    };
+    let shared = Shared::memory(brief_on());
+    let run = run::Run::start(&deaf(), requirement.clone(), "x", limits).expect("started");
+    assert!(shared.track(BRIEF_ID, run.stopper()));
+    let going = std::thread::spawn(move || run.wait());
+    std::thread::sleep(Duration::from_millis(100));
+    let started = Instant::now();
+    assert!(shared.stop_runs(QUIT_WAIT), "its pi is gone");
+    assert!(started.elapsed() <= QUIT_WAIT + Duration::from_millis(100), "{:?}", started.elapsed());
+    assert_eq!(going.join().unwrap().reason, run::QUIT);
+    let late = run::Run::start(&deaf(), requirement, "x", limits).expect("started");
+    assert!(!shared.track("routine-1", late.stopper()), "quitting: it's stopped at once");
+}
+
+#[test]
+fn a_file_that_cant_be_read_is_never_written_over_and_settings_says_why() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("unreadable");
+    let path = dir.join(FILE);
+    let mut mine = brief_on();
+    mine.add();
+    std::fs::write(&path, mine.to_json()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let shared = Shared::open(path.clone());
+    let problem = shared.problem();
+    shared.update(|r| r.get_mut(BRIEF_ID).unwrap().name = "Changed".into());
+    assert!(shared.flush(Duration::from_secs(5)));
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), mine.to_json(), "the user's routines are still there");
+    assert!(problem.as_deref().is_some_and(|p| p.contains("couldn't be read") && p.contains(FILE)), "{problem:?}");
+    assert_eq!(Shared::open(path).problem(), None, "readable again: nothing to say");
+}
+
+#[test]
 fn only_routines_that_are_on_due_and_not_running_start_and_none_without_connected_apps() {
     let zone = Fixed(3600);
     let at = wed(7, 30);
     let mut routines = brief_on();
     let other = routines.add().unwrap();
     routines.get_mut(&other).unwrap().schedule.minute = 8 * 60 + 30;
-    assert_eq!(due_now(&routines, &zone, at, true, &HashSet::new()), [(BRIEF_ID.to_owned(), day(2026, 11, 25))], "the other one is off");
-    assert!(due_now(&routines, &zone, at, false, &HashSet::new()).is_empty(), "connected apps off: none runs");
-    assert!(due_now(&routines, &zone, at, true, &HashSet::from([BRIEF_ID.to_owned()])).is_empty(), "running already");
+    assert_eq!(due_now(&routines, &zone, at, true, &HashSet::new(), None), [(BRIEF_ID.to_owned(), day(2026, 11, 25))], "the other one is off");
+    assert!(due_now(&routines, &zone, at, false, &HashSet::new(), None).is_empty(), "connected apps off: none runs");
+    assert!(due_now(&routines, &zone, at, true, &HashSet::from([BRIEF_ID.to_owned()]), None).is_empty(), "running already");
     routines.get_mut(BRIEF_ID).unwrap().last_slot = Some(day(2026, 11, 25));
-    assert!(due_now(&routines, &zone, at + 60, true, &HashSet::new()).is_empty(), "its slot ran");
+    assert!(due_now(&routines, &zone, at + 60, true, &HashSet::new(), None).is_empty(), "its slot ran");
+}
+
+#[test]
+fn a_slot_slept_through_runs_a_minute_after_the_mac_wakes_not_before_its_network_is_back() {
+    let zone = Fixed(3600);
+    let routines = brief_on();
+    // Asleep at 08:30, awake at 09:10.
+    let woke = wed(8, 10);
+    assert!(due_now(&routines, &zone, woke, true, &HashSet::new(), Some(woke)).is_empty(), "not on wake");
+    assert!(due_now(&routines, &zone, woke + 59, true, &HashSet::new(), Some(woke)).is_empty());
+    assert_eq!(due_now(&routines, &zone, woke + 60, true, &HashSet::new(), Some(woke)).len(), 1, "a minute later");
+    assert_eq!(wait(&routines, &zone, woke + 15, Some(woke)), Duration::from_secs(45), "the timer wakes for it");
+    let shared = Shared::memory(routines);
+    shared.woke(woke);
+    assert_eq!(shared.woke_at(), Some(woke));
 }
 
 #[test]
 fn the_timer_wakes_for_the_next_run_and_at_least_every_minute() {
     let zone = Fixed(3600);
     let routines = brief_on();
-    assert_eq!(wait(&routines, &zone, wed(7, 29)), Duration::from_secs(60));
-    assert_eq!(wait(&routines, &zone, wed(7, 30) - 20), Duration::from_secs(20));
-    assert_eq!(wait(&Routines::seeded(), &zone, wed(7, 30) - 20), Duration::from_secs(60), "off: just the minute");
+    assert_eq!(wait(&routines, &zone, wed(7, 29), None), Duration::from_secs(60));
+    assert_eq!(wait(&routines, &zone, wed(7, 30) - 20, None), Duration::from_secs(20));
+    assert_eq!(wait(&Routines::seeded(), &zone, wed(7, 30) - 20, None), Duration::from_secs(60), "off: just the minute");
 }
 
 #[test]
@@ -84,7 +158,7 @@ fn a_run_is_told_when_it_is_then_its_instructions() {
 }
 
 fn finished(outcome: Outcome, reason: &str, events: Vec<Event>) -> Finished {
-    Finished { outcome, reason: reason.into(), tokens: 4200, events }
+    Finished { outcome, reason: reason.into(), tokens: 4200, events, transient: false }
 }
 
 fn read_mail() -> Vec<Event> {
@@ -154,7 +228,7 @@ fn real_pi_runs_the_brief_read_only_in_a_scratch_layout() {
     let brief = Routine::morning_brief();
     let at = crate::history::now_secs() as i64;
     let started = std::time::Instant::now();
-    let done = execute(&brief, &data, &home, at);
+    let done = execute(&Shared::memory(Routines::seeded()), &brief, &data, &home, at);
     eprintln!("outcome {:?}, {} tokens, {:?}: {}", done.outcome, done.tokens, started.elapsed(), done.reason);
     let steps: Vec<&String> = done.events.iter().filter_map(|e| if let Event::Step { target, .. } = e { Some(target) } else { None }).collect();
     eprintln!("steps: {steps:?}");
@@ -171,7 +245,7 @@ fn a_routine_without_instructions_or_connected_apps_fails_saying_why_and_runs_no
     let mut empty = Routine::custom("routine-1");
     empty.on = true;
     let home = scratch("home");
-    let done = execute(&empty, &home.join("data"), &home, wed(7, 30));
+    let done = execute(&Shared::memory(Routines::seeded()), &empty, &home.join("data"), &home, wed(7, 30));
     assert_eq!(done.outcome, Outcome::Failed);
     assert!(done.reason.contains("no instructions"), "{}", done.reason);
     assert!(!home.join("data").exists(), "nothing set up");

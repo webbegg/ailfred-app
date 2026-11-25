@@ -5,13 +5,14 @@
 //! ([`delivery`]) with a notification ([`notify`]). What a routine is and when it runs is the
 //! core's (`ailfred_core::routine`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ailfred_core::routine::run::{Finished, Limits};
+use ailfred_core::routine::run::{self, Finished, Limits, Stopper};
 use ailfred_core::routine::schedule::{self, Local};
 use ailfred_core::routine::{Day, Outcome, Routine, Routines, Zone};
 
@@ -27,6 +28,8 @@ pub const FILE: &str = "routines.json";
 pub const TIME_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// How long a routine's pi gets to exit, then again after SIGTERM.
 const GRACE: Duration = Duration::from_secs(5);
+/// How long quitting waits for the runs going to stop.
+pub const QUIT_WAIT: Duration = Duration::from_secs(1);
 /// The longest the timer sleeps.
 const TICK: Duration = Duration::from_secs(60);
 
@@ -36,18 +39,19 @@ pub fn path_now() -> PathBuf {
 }
 
 /// The routines in `path`: seeded without a file; one that isn't JSON is moved aside (beside it,
-/// `.unreadable`), not overwritten, and they start seeded.
-fn load(path: &Path) -> Routines {
+/// `.unreadable`), not overwritten, and they start seeded. One that can't be read (its
+/// permissions, the disk) is an error, what Settings says: it's never written over.
+fn load(path: &Path) -> Result<Routines, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Routines::seeded(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Routines::seeded()),
         Err(e) => {
-            eprintln!("Ailfred: reading {} failed: {e}; the routines start as new", path.display());
-            return Routines::seeded();
+            eprintln!("Ailfred: reading {} failed: {e}; it's left as it is and the routines aren't saved", path.display());
+            return Err(format!("Your routines ({FILE}) couldn't be read ({e}), so they're left as they are: what you change here isn't saved, until Ailfred can read them again when it next starts."));
         }
     };
     if let Some(routines) = Routines::parse(&text) {
-        return routines;
+        return Ok(routines);
     }
     let mut aside = path.as_os_str().to_owned();
     aside.push(".unreadable");
@@ -55,7 +59,7 @@ fn load(path: &Path) -> Routines {
         Ok(()) => eprintln!("Ailfred: {} isn't JSON; moved to {} and the routines start as new", path.display(), PathBuf::from(&aside).display()),
         Err(e) => eprintln!("Ailfred: {} isn't JSON and couldn't be moved aside: {e}", path.display()),
     }
-    Routines::seeded()
+    Ok(Routines::seeded())
 }
 
 /// The routines, shared by the host, Settings and the timer: changed in memory, then written by
@@ -67,8 +71,18 @@ pub struct Shared {
 
 struct Inner {
     routines: Mutex<Routines>,
+    /// The number of the last change, counted under `routines`' lock: its file's thread writes
+    /// only a save newer than the last it wrote.
+    changes: AtomicU64,
     /// Their file's thread; None in memory only.
     saves: Option<Sender<Save>>,
+    /// Why they're in memory only, their file unreadable ([`load`]).
+    problem: Option<String>,
+    /// When the Mac last woke: catch-up waits for its network ([`schedule::settling`]).
+    woke: Mutex<Option<i64>>,
+    /// What stops each run going now; Ailfred quitting stops them all.
+    runs: Mutex<HashMap<String, Stopper>>,
+    quitting: AtomicBool,
     /// Wakes the timer (a change, the Mac's wake).
     poke: Mutex<Option<Sender<()>>>,
     /// The routines running now.
@@ -76,19 +90,27 @@ struct Inner {
 }
 
 enum Save {
-    Text(String),
+    /// The file as of change number .0.
+    Text(u64, String),
     Flush(Sender<()>),
 }
 
 impl Shared {
     /// The routines in `path`, written back there on each change.
     pub fn open(path: PathBuf) -> Shared {
-        let routines = load(&path);
+        let routines = match load(&path) {
+            Ok(routines) => routines,
+            Err(problem) => return Shared::with(Routines::seeded(), None, Some(problem)),
+        };
         let (saves, inbox) = mpsc::channel::<Save>();
         std::thread::spawn(move || {
+            let mut written = 0;
             for save in inbox {
                 match save {
-                    Save::Text(text) => {
+                    // Sent after the lock is let go, an older change's can come after a newer's.
+                    Save::Text(change, _) if change <= written => {}
+                    Save::Text(change, text) => {
+                        written = change;
                         let written = path.parent().map_or(Ok(()), history::ensure_private_dir).and_then(|()| history::write_atomic(&path, text.as_bytes()));
                         if let Err(e) = written {
                             eprintln!("Ailfred: saving the routines failed: {e}");
@@ -98,16 +120,33 @@ impl Shared {
                 }
             }
         });
-        Shared::with(routines, Some(saves))
+        Shared::with(routines, Some(saves), None)
     }
 
     /// `routines` in memory only (the Settings window's placeholder, tests).
     pub fn memory(routines: Routines) -> Shared {
-        Shared::with(routines, None)
+        Shared::with(routines, None, None)
     }
 
-    fn with(routines: Routines, saves: Option<Sender<Save>>) -> Shared {
-        Shared { inner: Arc::new(Inner { routines: Mutex::new(routines), saves, poke: Mutex::default(), running: Mutex::default() }) }
+    fn with(routines: Routines, saves: Option<Sender<Save>>, problem: Option<String>) -> Shared {
+        Shared {
+            inner: Arc::new(Inner {
+                routines: Mutex::new(routines),
+                changes: AtomicU64::new(0),
+                saves,
+                problem,
+                woke: Mutex::default(),
+                runs: Mutex::default(),
+                quitting: AtomicBool::new(false),
+                poke: Mutex::default(),
+                running: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Why the routines aren't saved: their file couldn't be read.
+    pub fn problem(&self) -> Option<String> {
+        self.inner.problem.clone()
     }
 
     pub fn get(&self) -> Routines {
@@ -119,9 +158,10 @@ impl Shared {
         let mut routines = self.inner.routines.lock().unwrap_or_else(|e| e.into_inner());
         let out = change(&mut routines);
         let text = routines.to_json();
+        let number = self.inner.changes.fetch_add(1, Ordering::SeqCst) + 1;
         drop(routines);
         if let Some(saves) = &self.inner.saves {
-            let _ = saves.send(Save::Text(text));
+            let _ = saves.send(Save::Text(number, text));
         }
         self.poke();
         out
@@ -154,21 +194,60 @@ impl Shared {
     pub fn running(&self) -> HashSet<String> {
         self.inner.running.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+
+    /// The Mac woke at `now`: the timer looks again, catch-up once the network settled.
+    pub fn woke(&self, now: i64) {
+        *self.inner.woke.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
+        self.poke();
+    }
+
+    fn woke_at(&self) -> Option<i64> {
+        *self.inner.woke.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Routine `id`'s run can be stopped by `stopper`; false once Ailfred is quitting (the
+    /// run is to stop at once).
+    fn track(&self, id: &str, stopper: Stopper) -> bool {
+        self.inner.runs.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned(), stopper);
+        !self.inner.quitting.load(Ordering::SeqCst)
+    }
+
+    fn untrack(&self, id: &str) {
+        self.inner.runs.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
+    }
+
+    /// Ailfred quits: every run going now is stopped (pi's abort, then SIGTERM and SIGKILL to
+    /// its group), waiting `wait` at most for them all; none starts after. Whether all are gone.
+    pub fn stop_runs(&self, wait: Duration) -> bool {
+        self.inner.quitting.store(true, Ordering::SeqCst);
+        let stoppers: Vec<Stopper> = self.inner.runs.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        // All told first, then waited for together.
+        for stopper in &stoppers {
+            stopper.stop(Duration::ZERO);
+        }
+        let end = Instant::now() + wait;
+        stoppers.iter().all(|stopper| stopper.stop(end.saturating_duration_since(Instant::now())))
+    }
 }
 
 /// The routines to start at `now`, with the day of the slot each runs for: those due
 /// ([`Routine::due`]: on, and a slot not run yet) and not running. None while the connected apps
 /// are off (`connected`): a routine has nothing to read then.
-pub fn due_now(routines: &Routines, zone: &dyn Zone, now: i64, connected: bool, running: &HashSet<String>) -> Vec<(String, Day)> {
-    if !connected {
+///
+/// None either for [`schedule::SETTLE`] after the Mac woke (`woke`): a run started before its
+/// network is back would fail.
+pub fn due_now(routines: &Routines, zone: &dyn Zone, now: i64, connected: bool, running: &HashSet<String>, woke: Option<i64>) -> Vec<(String, Day)> {
+    if !connected || schedule::settling(woke, now) {
         return Vec::new();
     }
     routines.list.iter().filter(|r| !running.contains(&r.id)).filter_map(|r| Some((r.id.clone(), r.due(zone, now)?.0))).collect()
 }
 
-/// How long the timer sleeps after `now`: until the next run, a minute at most, a second at least.
-pub fn wait(routines: &Routines, zone: &dyn Zone, now: i64) -> Duration {
-    let next = routines.list.iter().filter_map(|r| r.next(zone, now)).filter(|&at| at > now).min();
+/// How long the timer sleeps after `now`: until the next run, or the end of the settle after a
+/// wake (`woke`), a minute at most, a second at least.
+pub fn wait(routines: &Routines, zone: &dyn Zone, now: i64, woke: Option<i64>) -> Duration {
+    let settled = woke.map(|woke| woke + schedule::SETTLE).filter(|_| schedule::settling(woke, now));
+    let next = routines.list.iter().filter_map(|r| r.next(zone, now)).filter(|&at| at > now).chain(settled).min();
     next.map_or(TICK, |at| Duration::from_secs((at - now).clamp(1, TICK.as_secs() as i64) as u64))
 }
 
@@ -181,16 +260,16 @@ pub fn start_timer(shared: Shared, connected: impl Fn() -> bool + Send + 'static
     std::thread::spawn(move || {
         loop {
             let now = history::now_secs() as i64;
-            for (id, day) in due_now(&shared.get(), &Local, now, connected(), &shared.running()) {
+            for (id, day) in due_now(&shared.get(), &Local, now, connected(), &shared.running(), shared.woke_at()) {
                 eprintln!("Ailfred: routine {id} is due ({day})");
                 shared.update(|routines| {
                     if let Some(routine) = routines.get_mut(&id) {
-                        routine.last_slot = Some(day);
+                        routine.take_slot(day);
                     }
                 });
                 on_due(id);
             }
-            let sleep = wait(&shared.get(), &Local, history::now_secs() as i64);
+            let sleep = wait(&shared.get(), &Local, history::now_secs() as i64, shared.woke_at());
             if let Err(mpsc::RecvTimeoutError::Disconnected) = woken.recv_timeout(sleep) {
                 std::thread::sleep(sleep);
             }
@@ -215,10 +294,11 @@ pub fn prompt(routine: &Routine, zone: &dyn Zone, now: i64) -> String {
 }
 
 /// Runs `routine` now (`now`), its pi's folders under `data` and the user's setup in `home`;
-/// blocks until it's over (at most [`TIME_LIMIT`] and a grace). One without instructions, or
-/// with the connected apps off, fails at once, saying why.
-pub fn execute(routine: &Routine, data: &Path, home: &Path, now: i64) -> Finished {
-    let failed = |reason: String| Finished { outcome: Outcome::Failed, reason, tokens: 0, events: Vec::new() };
+/// blocks until it's over (at most [`TIME_LIMIT`] and a grace), or `shared` stops it
+/// ([`Shared::stop_runs`]). One without instructions, or with the connected apps off, fails at
+/// once, saying why.
+pub fn execute(shared: &Shared, routine: &Routine, data: &Path, home: &Path, now: i64) -> Finished {
+    let failed = |reason: String| Finished { outcome: Outcome::Failed, reason, tokens: 0, events: Vec::new(), transient: false };
     if routine.instructions.trim().is_empty() {
         return failed("It has no instructions: write them in Settings › Routines.".into());
     }
@@ -226,8 +306,20 @@ pub fn execute(routine: &Routine, data: &Path, home: &Path, now: i64) -> Finishe
     match crate::pi_setup::routine(&pi, data, home, routine.model_or_cheap()) {
         Ok((command, requirement)) => {
             eprintln!("Ailfred: routine {} runs on {}", routine.id, routine.model_or_cheap());
-            let limits = Limits { budget: routine.budget, time: TIME_LIMIT, grace: GRACE };
-            ailfred_core::routine::run::run(&command, requirement, &prompt(routine, &Local, now), limits)
+            let limits = Limits { budget: routine.budget, output: run::OUTPUT_CAP, time: TIME_LIMIT, guard: run::GUARD_TIME, grace: GRACE };
+            let run = match run::Run::start(&command, requirement, &prompt(routine, &Local, now), limits) {
+                Ok(run) => run,
+                Err(finished) => return finished,
+            };
+            if !shared.track(&routine.id, run.stopper()) {
+                // Ailfred is quitting: dropped, its pi stopped at once.
+                drop(run);
+                shared.untrack(&routine.id);
+                return failed(run::QUIT.into());
+            }
+            let finished = run.wait();
+            shared.untrack(&routine.id);
+            finished
         }
         Err(why) => failed(why),
     }

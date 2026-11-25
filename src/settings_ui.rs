@@ -845,6 +845,23 @@ mod tests {
     }
 
     #[test]
+    fn routines_whose_file_cant_be_read_say_so_in_their_section() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ailfred-settings-routines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(crate::routines::FILE);
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut s = routines_ui(true);
+        s.routines = crate::routines::Shared::open(path.clone());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let rt = frames(s);
+        assert!(text_of(&rt, "routines-problem").is_some_and(|t| t.contains("couldn't be read")), "{:?}", text_of(&rt, "routines-problem"));
+        assert_eq!(text_of(&frames(routines_ui(true)), "routines-problem"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn with_connected_apps_off_the_section_says_routines_dont_run_and_run_now_does_nothing() {
         let mut rt = frames(routines_ui(false));
         assert!(text_of(&rt, "routines-off").is_some_and(|t| t.contains("Connected apps")), "{:?}", text_of(&rt, "routines-off"));
@@ -859,7 +876,7 @@ mod tests {
         let mut s = routines_ui(true);
         s.toggle_routine(BRIEF_ID);
         assert!(s.routines.get().get(BRIEF_ID).unwrap().on, "kept");
-        s.routines.update(|r| r.get_mut(BRIEF_ID).unwrap().last = Some(LastRun { at: 1_794_990_000, outcome: Outcome::OverBudget, reason: "x".into(), tokens: 201_500, conversation: None }));
+        s.routines.update(|r| r.get_mut(BRIEF_ID).unwrap().last = Some(LastRun { at: 1_794_990_000, outcome: Outcome::OverBudget, reason: "x".into(), tokens: 201_500, conversation: None, transient: false }));
         s.run_routine_now(BRIEF_ID);
         assert_eq!(s.ran, [BRIEF_ID]);
         let rt = frames(s);
@@ -941,7 +958,7 @@ mod tests {
             for routine in &mut r.list {
                 routine.on = true;
                 routine.name = "Weekly planning and review".into();
-                routine.last = Some(LastRun { at: 1_794_990_000, outcome: Outcome::TimedOut, reason: "x".into(), tokens: 199_000, conversation: None });
+                routine.last = Some(LastRun { at: 1_794_990_000, outcome: Outcome::TimedOut, reason: "x".into(), tokens: 199_000, conversation: None, transient: false });
             }
         });
         assert_eq!(s.routines.get().list.len(), MAX);

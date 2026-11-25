@@ -94,6 +94,9 @@ pub fn routine_command(pi: &Path, layout: &Layout, real_home: &Path, path: &OsSt
         _ => model,
     };
     command.arg("--model").arg(id).args(["--tools", "mcp__composio__*", "--no-skills", "--no-context-files"]);
+    // Not the default level the copied settings give the chat's pi (often high): a routine
+    // reads and summarizes, and thinking spends its budget.
+    command.args(["--thinking", "off"]);
     command.arg("--append-system-prompt").arg(ROUTINE_NOTE);
     command
 }
@@ -206,10 +209,29 @@ fn computer_server(layout: &Layout, endpoint: Option<&crate::computer::server::E
     set_server(layout, COMPUTER_SERVER, entry, "computer control's server")
 }
 
+/// One read-modify-write of pi's `mcp.json` at a time: the chat's pi starting, Settings and a
+/// routine's run each change it, from threads of their own.
+static MCP_JSON: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Holds [`MCP_JSON`] while it's alive: [`set_server_held`] needs one.
+pub(crate) struct McpLock {
+    _held: std::sync::MutexGuard<'static, ()>,
+}
+
+/// Takes [`MCP_JSON`], waiting for whoever has it.
+pub(crate) fn lock_mcp_json() -> McpLock {
+    McpLock { _held: MCP_JSON.lock().unwrap_or_else(|e| e.into_inner()) }
+}
+
 /// The server `name` in pi's `mcp.json` as `entry`, or taken out (None); its other servers and
 /// settings stay. A file pi can't read either (see [`pi_reads`]) is left as it is, with an error
 /// naming `what`: replacing it would drop the user's other servers.
 fn set_server(layout: &Layout, name: &str, entry: Option<serde_json::Value>, what: &str) -> io::Result<()> {
+    set_server_held(&lock_mcp_json(), layout, name, entry, what)
+}
+
+/// [`set_server`], [`MCP_JSON`] already taken.
+fn set_server_held(_: &McpLock, layout: &Layout, name: &str, entry: Option<serde_json::Value>, what: &str) -> io::Result<()> {
     let path = layout.agent.join("mcp.json");
     let saved = match std::fs::read_to_string(&path) {
         Ok(text) => Some(text),
@@ -257,14 +279,17 @@ fn pi_reads(text: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
 fn write_owner_only(path: &Path, text: &str) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    // A name of its own for each write (this process, then a count), so no two writers share one.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut next = path.as_os_str().to_owned();
-    next.push(".new");
+    next.push(format!(".{}.{}.new", std::process::id(), WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
     let next = PathBuf::from(next);
     let _ = std::fs::remove_file(&next);
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&next)?;
-    file.write_all(text.as_bytes())?;
-    drop(file);
-    std::fs::rename(&next, path)
+    let written = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&next).and_then(|mut file| file.write_all(text.as_bytes())).and_then(|()| std::fs::rename(&next, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&next);
+    }
+    written
 }
 
 /// The [`LATEST_SCREENSHOT`] extension in pi's extensions folder while computer control is on
@@ -602,6 +627,7 @@ mod tests {
         // the user's pi by an extension Ailfred's pi doesn't load, would be unknown to it).
         assert_eq!((after("--provider"), after("--model")), (None, Some("claude-haiku-5-5")), "the cheap one, by name: {args:?}");
         assert_eq!(after("--tools"), Some("mcp__composio__*"));
+        assert_eq!(after("--thinking"), Some("off"), "not the user's default (high): a routine's run spends little");
         assert!(args.iter().any(|a| a == "--no-skills") && args.iter().any(|a| a == "--no-context-files"));
         assert!(!args.iter().any(|a| a == "--no-extensions" || a == "-ne"), "the guard is an extension");
         let note = after("--append-system-prompt").expect("a note for the model");
