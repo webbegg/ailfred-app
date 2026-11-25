@@ -180,9 +180,10 @@ opened since) answers nothing either: it goes as a message, and a stale decline 
 `AILFRED_CONNECTIONS=readonly` in pi's environment, read once as the guard loads, blocks without
 asking all that would ask: every Composio write, every call that keeps memory or a workbench
 copy at Composio, and, tainted or not, `bash`, `write`, `edit`, the memory's tools, other
-servers' tools and unknown tools. Reads still run (the memory is still given to the model). Any value other than none, `""` or `ask` counts as read-only, so a typo
-can't open the writes. The chat's pi doesn't set it; background routines will (with
-`--tools 'mcp__composio__*'` too, but read-only mode holds without it).
+servers' tools and unknown tools. Reads still run (the memory is still given to the model). Any
+value other than none, `""` or `ask` counts as read-only, so a typo can't open the writes. The
+chat's pi doesn't set it; routines do (with `--tools 'mcp__composio__*'` too, but read-only mode
+holds without it): `docs/routines.md`.
 
 ## What isn't protected
 

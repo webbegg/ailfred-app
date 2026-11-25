@@ -6,5 +6,6 @@ pub mod memory;
 pub mod mock_model;
 pub mod pi;
 pub mod reply;
+pub mod routine;
 pub mod spawn;
 pub mod turn;

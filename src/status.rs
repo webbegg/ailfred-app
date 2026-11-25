@@ -21,6 +21,9 @@ pub enum Status {
     Error(String),
     /// A reply finished while the chat was hidden. Until the chat is seen.
     Replied,
+    /// A routine's run came in (what it says, "Morning brief — Wed 25 Nov is ready"). Until
+    /// that conversation is opened.
+    Routine(String),
 }
 
 impl Status {
@@ -34,6 +37,7 @@ impl Status {
             Status::NeedsYou(question) => format!("Ailfred needs you: {question}"),
             Status::Error(why) => format!("Ailfred: {why}"),
             Status::Replied => "Ailfred replied".into(),
+            Status::Routine(what) => format!("Ailfred: {what}"),
         }
     }
 }
@@ -53,6 +57,8 @@ pub struct Tracker {
     shown: bool,
     /// Replies steered into the run going: each takes over when its events come.
     steered: Vec<u64>,
+    /// A routine's conversation not opened yet (its id), and what the icon says of it.
+    unread: Option<(String, String)>,
 }
 
 impl Tracker {
@@ -121,12 +127,35 @@ impl Tracker {
         }
     }
 
+    /// A routine's run was saved as conversation `id`; `what` says so. It shows while nothing
+    /// else does, until that conversation is opened ([`Tracker::opened`]).
+    pub fn routine_came(&mut self, id: &str, what: &str) {
+        self.unread = Some((id.to_owned(), what.to_owned()));
+    }
+
+    /// Conversation `id` was opened: if a routine's run waited to be read there, it's read.
+    /// Whether it was.
+    pub fn opened(&mut self, id: &str) -> bool {
+        let read = self.unread.as_ref().is_some_and(|(unread, _)| unread == id);
+        if read {
+            self.unread = None;
+        }
+        read
+    }
+
+    /// The routine's conversation waiting to be read, and what the icon says of it.
+    #[cfg(test)]
+    pub fn unread(&self) -> Option<(&str, &str)> {
+        self.unread.as_ref().map(|(id, what)| (id.as_str(), what.as_str()))
+    }
+
     pub fn status(&self) -> Status {
         if let Some(asked @ Status::NeedsYou(_)) = &self.after {
             return asked.clone();
         }
         if self.current.is_none() {
-            return self.after.clone().unwrap_or(Status::Idle);
+            let routine = || self.unread.as_ref().map_or(Status::Idle, |(_, what)| Status::Routine(what.clone()));
+            return self.after.clone().unwrap_or_else(routine);
         }
         match self.steps.last() {
             _ if self.starting => Status::Starting,
@@ -277,6 +306,28 @@ mod tests {
         assert_eq!(t.status(), Status::Working("Running cargo test".into()));
         t.event(2, &Event::Taken);
         assert_eq!(t.status(), Status::Working("Running cargo test".into()), "it's over: nothing to follow");
+    }
+
+    #[test]
+    fn a_routines_run_leaves_a_mark_until_its_conversation_is_opened() {
+        let mut t = Tracker::default();
+        t.shown(true);
+        t.routine_came("brief-1", "Morning brief — Wed 25 Nov is ready");
+        let ready = Status::Routine("Morning brief — Wed 25 Nov is ready".into());
+        assert_eq!(t.status(), ready, "even with the chat showing: it's another conversation");
+        assert_eq!(t.unread(), Some(("brief-1", "Morning brief — Wed 25 Nov is ready")));
+        // A reply going shows over it, and it comes back after.
+        t.start(1, false);
+        assert_eq!(t.status(), Status::Thinking);
+        t.event(1, &Event::Done);
+        assert_eq!(t.status(), ready);
+        t.stop();
+        assert_eq!(t.status(), ready, "Cmd+N doesn't read it");
+        assert!(!t.opened("other"), "another conversation");
+        assert_eq!(t.status(), ready);
+        assert!(t.opened("brief-1"));
+        assert_eq!((t.status(), t.unread()), (Status::Idle, None));
+        assert_eq!(ready.tooltip(), "Ailfred: Morning brief — Wed 25 Nov is ready");
     }
 
     #[test]

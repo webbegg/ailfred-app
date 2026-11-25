@@ -17,6 +17,8 @@ use crate::keychain;
 use crate::model;
 use crate::settings::{HotKey, Settings, ShortcutFor};
 
+mod routines;
+
 /// The window's size in points.
 pub const SIZE: (f32, f32) = (860.0, 700.0);
 /// Its two columns' width, and the gap between them, inside its 24-point padding.
@@ -67,6 +69,18 @@ pub struct SettingsUi {
     signing_in: bool,
     /// Why the connected apps couldn't be set up, last time they were switched on.
     connections_error: Option<String>,
+    /// The routines (the host's and the timer's too), and the one in the editor, if open.
+    routines: crate::routines::Shared,
+    editing: Option<routines::Editor>,
+    /// Now, in Unix seconds, for their next and last runs.
+    clock: fn() -> i64,
+    /// The routines Run now asked for.
+    #[cfg(test)]
+    ran: Vec<String>,
+}
+
+fn now() -> i64 {
+    crate::history::now_secs() as i64
 }
 
 /// Whether Ailfred's pi has Composio's tokens (names in a file only: cheap, nothing asked).
@@ -85,7 +99,7 @@ fn pi_status() -> String {
 }
 
 impl SettingsUi {
-    pub fn new(settings: Settings, host: AppHandle<Host>, capture: HotKey, quick: HotKey) -> SettingsUi {
+    pub fn new(settings: Settings, host: AppHandle<Host>, capture: HotKey, quick: HotKey, routines: crate::routines::Shared) -> SettingsUi {
         let recorder = ShortcutRecorderState::new(settings.shortcut());
         let quick_recorder = ShortcutRecorderState::new(settings.quick_shortcut());
         let folder = settings.folder();
@@ -95,6 +109,11 @@ impl SettingsUi {
         let local_server = settings.local_server();
         let connected_apps = settings.connected_apps(|| false);
         SettingsUi {
+            routines,
+            editing: None,
+            clock: now,
+            #[cfg(test)]
+            ran: Vec::new(),
             computer_control,
             local_server,
             connected_apps,
@@ -285,6 +304,9 @@ impl SettingsUi {
         self.check_permissions();
     }
 
+    /// A routine ran, or started: its lines show it (the next frame reads them again).
+    pub fn routines_changed(&mut self) {}
+
     fn toggle_reduce_motion(&mut self) {
         self.ignore_reduce_motion = !self.ignore_reduce_motion;
         self.settings.set_ignore_reduce_motion(self.ignore_reduce_motion);
@@ -297,6 +319,11 @@ impl SettingsUi {
         let recorder = ShortcutRecorderState::new(settings.shortcut());
         let quick_recorder = ShortcutRecorderState::new(settings.quick_shortcut());
         SettingsUi {
+            routines: crate::routines::Shared::memory(ailfred_core::routine::Routines::seeded()),
+            editing: None,
+            clock: now,
+            #[cfg(test)]
+            ran: Vec::new(),
             computer_control: settings.computer_control(),
             local_server: settings.local_server(),
             connected_apps: settings.connected_apps(|| false),
@@ -378,8 +405,15 @@ pub fn view(s: &SettingsUi, cx: &mut Cx<SettingsUi>) -> El {
         model_section = model_section.child(text(s.status.clone()).key("status").font(k.ty.small).color(k.c.text_weak));
     }
     // Two columns, so it fits a 900-point screen: what the user sets up (shortcuts, folder,
-    // model), and what the Mac and the model may do.
-    let left = col().key("left").w(COLUMN).gap(18.0).child(shortcuts).child(col().gap(8.0).child(label("Save screenshots to")).child(folder)).child(model_section);
+    // model, routines), and what the Mac and the model may do.
+    let left = col()
+        .key("left")
+        .w(COLUMN)
+        .gap(18.0)
+        .child(shortcuts)
+        .child(col().gap(8.0).child(label("Save screenshots to")).child(folder))
+        .child(model_section)
+        .child(routines::section(s, k, label("Routines")));
     let mut right = col().key("right").w(COLUMN).gap(18.0);
     if let Some(allowed) = s.screen_recording {
         right = right.child(permissions(allowed, s.accessibility, k, label("Permissions")));
@@ -413,7 +447,11 @@ pub fn view(s: &SettingsUi, cx: &mut Cx<SettingsUi>) -> El {
                 s.check_permissions();
             }
         })
-        .child(row().w_full().items_start().gap(COLUMN_GAP).child(left).child(right));
+        .child(match &s.editing {
+            // The routine editor takes the window while it's open.
+            Some(editor) => routines::editor(s, editor, k),
+            None => row().w_full().items_start().gap(COLUMN_GAP).child(left).child(right),
+        });
     if let Some(error) = &s.error {
         page = page.child(text(error.clone()).wrap().font(k.ty.small).color(k.c.text_weak));
     }
@@ -771,6 +809,148 @@ mod tests {
         let rt = frames(s);
         inside(&rt);
         assert!(shown(&rt).iter().any(|e| e.key.as_deref() == Some("version")), "the version is shown, at the bottom");
+        let low = shown(&rt).iter().filter(|e| e.key.is_some() || !e.role.is_empty()).filter(|e| e.rect[3] < SIZE.1 - 1.0).map(|e| e.rect[1] + e.rect[3]).fold(0.0, f32::max);
+        assert!(low + 24.0 <= SIZE.1, "the lowest ends at {low}");
+    }
+
+    // Routines.
+
+    use ailfred_core::routine::{BRIEF_ID, LastRun, MAX, Outcome};
+
+    fn routines_ui(connected: bool) -> SettingsUi {
+        let mut s = ui();
+        s.connected_apps = connected;
+        s.clock = || 1_795_000_000;
+        s
+    }
+
+    fn text_of(rt: &Runtime<SettingsUi>, key: &str) -> Option<String> {
+        shown(rt).into_iter().find(|e| e.key.as_deref() == Some(key)).and_then(|e| e.text)
+    }
+
+    fn button(rt: &Runtime<SettingsUi>, label: &str) -> bool {
+        shown(rt).iter().any(|e| e.role == "button" && e.label.as_deref() == Some(label))
+    }
+
+    #[test]
+    fn the_routines_section_lists_the_brief_off_with_its_schedule_edit_and_run_now() {
+        let rt = frames(routines_ui(true));
+        let els = shown(&rt);
+        assert!(els.iter().any(|e| e.role == "checkbox" && e.label.as_deref() == Some("Morning brief")), "its switch");
+        assert!(els.iter().any(|e| e.text.as_deref() == Some("Weekdays 08:30")));
+        assert!(button(&rt, "Edit…") && button(&rt, "Run now") && button(&rt, "New routine"));
+        assert_eq!(text_of(&rt, "routine-runs-morning-brief").as_deref(), Some("Off"));
+        assert_eq!(text_of(&rt, "routines-off"), None, "the connected apps are on");
+        inside(&rt);
+    }
+
+    #[test]
+    fn with_connected_apps_off_the_section_says_routines_dont_run_and_run_now_does_nothing() {
+        let mut rt = frames(routines_ui(false));
+        assert!(text_of(&rt, "routines-off").is_some_and(|t| t.contains("Connected apps")), "{:?}", text_of(&rt, "routines-off"));
+        rt.update(|s, _| {
+            s.run_routine_now(BRIEF_ID);
+            assert!(s.ran.is_empty());
+        });
+    }
+
+    #[test]
+    fn turning_the_brief_on_keeps_it_shows_its_next_run_and_its_last_and_run_now_runs_it() {
+        let mut s = routines_ui(true);
+        s.toggle_routine(BRIEF_ID);
+        assert!(s.routines.get().get(BRIEF_ID).unwrap().on, "kept");
+        s.routines.update(|r| r.get_mut(BRIEF_ID).unwrap().last = Some(LastRun { at: 1_794_990_000, outcome: Outcome::OverBudget, reason: "x".into(), tokens: 201_500, conversation: None }));
+        s.run_routine_now(BRIEF_ID);
+        assert_eq!(s.ran, [BRIEF_ID]);
+        let rt = frames(s);
+        let runs = text_of(&rt, "routine-runs-morning-brief").unwrap_or_default();
+        assert!(runs.starts_with("Next: ") && runs.contains("over budget, 202k tokens"), "{runs}");
+    }
+
+    #[test]
+    fn the_editor_keeps_each_change_and_a_time_that_isnt_one_says_so() {
+        let mut s = routines_ui(true);
+        s.edit_routine(BRIEF_ID);
+        let brief = |s: &SettingsUi| s.routines.get().get(BRIEF_ID).cloned().unwrap();
+        s.editing.as_mut().unwrap().time = TextEdit::new("07:45");
+        s.edited();
+        assert_eq!(brief(&s).schedule.minute, 7 * 60 + 45);
+        s.editing.as_mut().unwrap().time = TextEdit::new("7:7");
+        s.edited();
+        assert_eq!(brief(&s).schedule.minute, 7 * 60 + 45, "the time it had");
+        assert!(s.editing.as_ref().unwrap().error.as_deref().is_some_and(|e| e.contains("HH:MM")));
+        s.editing.as_mut().unwrap().time = TextEdit::new("07:50");
+        s.editing.as_mut().unwrap().budget = TextEdit::new("50,000");
+        s.editing.as_mut().unwrap().instructions = TextEdit::new("Only my calendar.");
+        s.edited();
+        assert!(s.editing.as_ref().unwrap().error.is_none());
+        s.toggle_weekday(5);
+        s.pick_routine_model(2);
+        s.toggle_edited();
+        let b = brief(&s);
+        assert_eq!((b.schedule.minute, b.budget, b.instructions.as_str()), (7 * 60 + 50, 50_000, "Only my calendar."));
+        assert!(b.schedule.days.has(5) && b.on);
+        assert_eq!(b.model, routines::models()[2].0);
+        assert_eq!(routines::models()[0], (String::new(), "Cheap (claude-haiku-5-5)".to_owned()), "the cheap one first");
+        let mut rt = frames(s);
+        let els = shown(&rt);
+        assert!(els.iter().any(|e| e.key.as_deref() == Some("routine-editor")));
+        assert!(els.iter().any(|e| e.label.as_deref() == Some("Instructions")));
+        assert!(els.iter().any(|e| e.text.as_deref() == Some("Cheap (claude-haiku-5-5)") || e.label.as_deref() == Some("Cheap (claude-haiku-5-5)")), "the model picker");
+        assert_eq!(els.iter().filter(|e| e.role == "checkbox" && e.label.as_deref().is_some_and(|l| l.len() == 3)).count(), 7, "a switch a weekday");
+        assert!(button(&rt, "Run now") && !button(&rt, "Delete"), "the brief can't be deleted");
+        inside(&rt);
+        let low = els.iter().filter(|e| e.key.is_some() || !e.role.is_empty()).filter(|e| e.rect[3] < SIZE.1 - 1.0).map(|e| e.rect[1] + e.rect[3]).fold(0.0, f32::max);
+        assert!(low + 24.0 <= SIZE.1, "the editor fits: its lowest ends at {low}");
+        rt.update(|s, _| s.done_editing());
+        rt.frame(1.0 / 60.0);
+        assert!(text_of(&rt, "routine-runs-morning-brief").is_some(), "back to the list");
+    }
+
+    #[test]
+    fn a_routine_of_the_users_can_be_added_and_deleted_but_the_brief_cannot() {
+        let mut s = routines_ui(true);
+        s.add_routine();
+        let id = s.editing.as_ref().map(|e| e.id.clone()).expect("opened in the editor");
+        assert!(id != BRIEF_ID && s.routines.get().list.len() == 2);
+        let shared = s.routines.clone();
+        let rt = frames(s);
+        assert!(button(&rt, "Delete"));
+        let mut s = routines_ui(true);
+        s.routines = shared;
+        s.edit_routine(&id);
+        s.delete_routine();
+        assert!(s.editing.is_none() && s.routines.get().list.len() == 1);
+        s.edit_routine(BRIEF_ID);
+        s.delete_routine();
+        assert!(s.editing.is_some() && s.routines.get().get(BRIEF_ID).is_some());
+    }
+
+    #[test]
+    fn the_worst_case_fits_with_every_routine_and_its_last_run() {
+        let mut s = routines_ui(true);
+        s.check_screen_recording = || false;
+        s.check_accessibility = || false;
+        s.check_signed_in = || false;
+        s.refresh_status();
+        s.toggle_computer_control();
+        s.toggle_connected_apps();
+        s.toggle_connected_apps();
+        s.routines.update(|r| {
+            while r.add().is_some() {}
+            for routine in &mut r.list {
+                routine.on = true;
+                routine.name = "Weekly planning and review".into();
+                routine.last = Some(LastRun { at: 1_794_990_000, outcome: Outcome::TimedOut, reason: "x".into(), tokens: 199_000, conversation: None });
+            }
+        });
+        assert_eq!(s.routines.get().list.len(), MAX);
+        for (which, notice) in [(ShortcutFor::Capture, "⌘⇧J isn't available: ⇧⌘Space works instead."), (ShortcutFor::QuickInput, "⌃⌥J isn't available: ⌃⌥Space works instead.")] {
+            s.shortcut_notice(which, None, notice.into());
+        }
+        s.error = Some("Couldn't save the key in the Keychain: The user name or passphrase you entered is not correct.".into());
+        let rt = frames(s);
+        inside(&rt);
         let low = shown(&rt).iter().filter(|e| e.key.is_some() || !e.role.is_empty()).filter(|e| e.rect[3] < SIZE.1 - 1.0).map(|e| e.rect[1] + e.rect[3]).fold(0.0, f32::max);
         assert!(low + 24.0 <= SIZE.1, "the lowest ends at {low}");
     }

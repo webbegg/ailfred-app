@@ -771,7 +771,7 @@ mod tests {
         chat.place(Insets::default(), [1440.0, 900.0]);
         chat.open();
         let cut = |text: &str| LoadedMessage { text: text.into(), files: Vec::new(), pngs: Vec::new(), reply: Some(SavedReply { state: ReplyState::Interrupted, text: "Half".into(), ..SavedReply::default() }) };
-        chat.load(Loaded { id: "20240101-000000-0001".into(), created: 1, title: None, title_by_user: false, session: None, messages: vec![cut("one"), cut("two")], next_png: 0 });
+        chat.load(Loaded { id: "20240101-000000-0001".into(), created: 1, title: None, title_by_user: false, session: None, messages: vec![cut("one"), cut("two")], next_png: 0, routine: None });
         let mut rt = Runtime::new(W { chat }, window, (1440.0, 900.0), Env::new(true, 2.0));
         rt.frame(1.0 / 60.0);
         let k = keys(&rt);
@@ -790,7 +790,7 @@ mod tests {
         chat.place(Insets::default(), [1440.0, 900.0]);
         chat.open();
         let message = LoadedMessage { text: "hi".into(), files: Vec::new(), pngs: Vec::new(), reply: Some(SavedReply { state: ReplyState::Done, text: text.into(), ..SavedReply::default() }) };
-        chat.load(Loaded { id: "20240101-000000-0004".into(), created: 1, title: None, title_by_user: false, session: None, messages: vec![message], next_png: 0 });
+        chat.load(Loaded { id: "20240101-000000-0004".into(), created: 1, title: None, title_by_user: false, session: None, messages: vec![message], next_png: 0, routine: None });
         let mut rt = Runtime::new(W { chat }, window, (1440.0, 900.0), Env::new(true, 2.0));
         settle(&mut rt, 10);
         let els = rt.elements();
@@ -815,7 +815,7 @@ mod tests {
         let mut chat = Chat::new(None);
         chat.place(Insets::default(), [1440.0, 900.0]);
         chat.open();
-        chat.load(Loaded { id: "20240101-000000-0003".into(), created: 1, title: None, title_by_user: false, session: None, messages: vec![LoadedMessage { text: "which?".into(), files: Vec::new(), pngs: Vec::new(), reply }], next_png: 0 });
+        chat.load(Loaded { id: "20240101-000000-0003".into(), created: 1, title: None, title_by_user: false, session: None, messages: vec![LoadedMessage { text: "which?".into(), files: Vec::new(), pngs: Vec::new(), reply }], next_png: 0, routine: None });
         let mut rt = Runtime::new(W { chat }, window, (1440.0, 900.0), Env::new(true, 2.0));
         settle(&mut rt, 10);
         let k = keys(&rt);
@@ -834,7 +834,7 @@ mod tests {
         chat.open();
         let said = |i: usize| LoadedMessage { text: format!("m{i}"), files: Vec::new(), pngs: Vec::new(), reply: Some(SavedReply { state: ReplyState::Done, text: "ok".into(), ..SavedReply::default() }) };
         let messages = (0..chat::PAGE + 3).map(said).collect();
-        chat.load(Loaded { id: "20240101-000000-0002".into(), created: 1, title: None, title_by_user: false, session: None, messages, next_png: 0 });
+        chat.load(Loaded { id: "20240101-000000-0002".into(), created: 1, title: None, title_by_user: false, session: None, messages, next_png: 0, routine: None });
         let mut rt = Runtime::new(W { chat }, window, (1440.0, 900.0), Env::new(true, 2.0));
         settle(&mut rt, 10);
         assert!(has(&rt, "msg-3") && !has(&rt, "msg-2") && !has(&rt, "msg-0"), "the latest page only");

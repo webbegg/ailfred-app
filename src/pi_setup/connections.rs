@@ -21,6 +21,9 @@ pub const URL: &str = "https://connect.composio.dev/mcp";
 const GUARD_FILE: &str = "ailfred-connections-guard.js";
 /// The command the guard registers in pi: pi lists it (`get_commands`) once the guard loaded.
 pub const GUARD_COMMAND: &str = "ailfred-connections-guard";
+/// The variable that, set to `readonly` in pi's environment, has the guard block every write
+/// without asking (routines set it).
+pub const MODE: &str = "AILFRED_CONNECTIONS";
 /// The guard made by hand before this one: left there, it would ask a second time.
 const HAND_MADE_GUARD: &str = "composio-guard.ts";
 /// How long signing in may take, the browser's part included (pi's default).
@@ -57,6 +60,9 @@ pub fn now() -> bool {
 /// the guard written whole, every Composio server ([`composio_servers`]) is taken out, the
 /// user's own too, and the error names them.
 pub(super) fn apply(layout: &Layout, on: bool) -> io::Result<()> {
+    // One at a time: the chat's pi, Settings and a routine's run each write the guard and mcp.json.
+    static APPLYING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = APPLYING.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = guard(layout) {
         let mut names = read_servers(layout).map(|config| composio_servers(&config)).unwrap_or_default();
         if !names.iter().any(|n| n == SERVER) {

@@ -51,6 +51,22 @@ fn a_leftover_loose_tmp_doesnt_make_the_conversation_readable_by_others() {
     assert_eq!(mode(&dir.join(format!("{id}.json"))), 0o600);
 }
 
+#[test]
+fn a_routines_conversation_keeps_its_routine_and_recent_marks_it() {
+    let dir = scratch("routine");
+    let id = "20261125-073000-abcd";
+    let brief = Saved { title: Some("Morning brief — Wed 25 Nov".into()), routine: Some("morning-brief".into()), ..saved(id, 5, &["Morning brief"]) };
+    store::write_snapshot(&dir, &snapshot(brief)).unwrap();
+    store::write_snapshot(&dir, &snapshot(saved("20261125-090000-0001", 4, &["hi"]))).unwrap();
+    let loaded = load(&dir, id).unwrap();
+    assert_eq!(loaded.routine.as_deref(), Some("morning-brief"));
+    let labels: Vec<String> = scan(&dir).into_iter().map(|e| e.label).collect();
+    assert_eq!(labels, [format!("{ROUTINE_MARK}Morning brief — Wed 25 Nov"), "hi".to_owned()]);
+    // A conversation of the user's says nothing about routines in its file.
+    let text = std::fs::read_to_string(dir.join("20261125-090000-0001.json")).unwrap();
+    assert!(!text.contains("routine"), "{text}");
+}
+
 // Ids.
 
 #[test]

@@ -44,6 +44,8 @@ own window) with Claude. Words used here and in the UI: see `CONTEXT.md`.
   pi's agent folder (plain JavaScript, tested from cargo with `node`): the connected apps'
   guard (`connections_guard.js`, `docs/connected-apps.md`), the memory (`memory.js`,
   `docs/memory.md`) and the latest-screenshot one.
+- `routines.rs` (with `src/routines/`) keeps, times, runs and delivers the routines; what a routine
+  is, its schedule, budget and run protocol are the core's `routine.rs` (`docs/routines.md`).
 - `main.rs` holds the `Host`: the windowless app that owns the overlay, the quick input, the chat
   window, the tray and the shortcuts, and routes the chat between side panel and window.
 - macOS-only calls (`objc2-*`) stay in small modules (`capture.rs`, `login.rs`, `screens.rs`,
