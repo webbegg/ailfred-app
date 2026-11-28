@@ -28,9 +28,14 @@ objc2-application-services = { version = "0.3.2", default-features = false, feat
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-core-text = "0.3.2"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSString", "NSURL", "NSURLRequest", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSBundle", "NSDictionary", "NSError", "NSGeometry", "NSNotification", "NSString", "NSURL", "NSURLRequest", "NSValue"] }
 objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "objc2-core-foundation", "objc2-core-graphics", "SCShareableContent", "SCStream", "SCScreenshotManager", "libc"] }
 objc2-service-management = "0.3.2"
+# Notifications as Ailfred's own (src/notify.rs): a routine's result, and its click opening it.
+objc2-user-notifications = { version = "0.3.2", default-features = false, features = [
+    "std", "bitflags", "block2", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse",
+    "UNNotificationSettings", "UNNotificationSound", "UNNotificationTrigger", "UNUserNotificationCenter",
+] }
 # The web view window (T21): a WKWebView showing the React client in web/.
 objc2-web-kit = { version = "0.3.2", default-features = false, features = [
     "std", "block2", "objc2-app-kit", "objc2-core-foundation", "WKFrameInfo", "WKNavigation", "WKNavigationAction", "WKNavigationDelegate", "WKPreferences",

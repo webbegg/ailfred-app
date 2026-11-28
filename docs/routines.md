@@ -128,9 +128,20 @@ Settings shows each routine's next run and its last one: when, the outcome and t
 - **The menu bar.** The icon shows its dot and its tooltip says "Ailfred: Morning brief — Wed 25
   Nov is ready" (or how it ended), and the menu gets "Open Morning brief — Wed 25 Nov" at the
   top. Opening that conversation (from there or from Recent) clears both.
-- **A notification**, through `osascript -e 'display notification …'`: Ailfred has no
-  notification permission of its own without a new crate, so macOS shows it as Script Editor's,
-  and clicking it opens nothing of Ailfred's. The menu bar's mark leads to the brief.
+- **A notification**, Ailfred's own (`src/notify.rs`, UserNotifications'
+  `UNUserNotificationCenter`): the conversation's title and how it went, with the default
+  sound, its `userInfo` carrying the conversation's id (`conversation`). Clicking it opens that
+  conversation in the chat, as Recent does; one deleted since opens the chat. It shows as a
+  banner even while Ailfred is in front. macOS asks the user (alerts and sounds) the first time
+  one is due, never at launch. Turned down, or off later in System Settings › Notifications,
+  nothing is shown (the menu bar's mark still leads to it), and Settings › Routines says
+  "Notifications are off for Ailfred in System Settings." with a button to that pane; Settings
+  asks macOS again (without prompting) each time it opens.
+- **Outside a bundle** (`cargo run`, the tests): the framework throws in a process that isn't
+  an `.app` with a bundle id (`NSBundle.mainBundle`), so it's never touched there, and the
+  notification goes through `osascript -e 'display notification …'` instead, shown as Script
+  Editor's, a click opening nothing of Ailfred's. Any bundle with an id, stable (`com.ailfred`,
+  `scripts/bundle-mac`) or dev, gets the native ones.
 
 ## The trust boundary
 

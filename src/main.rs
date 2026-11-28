@@ -19,6 +19,7 @@ mod history;
 mod login;
 mod marks;
 mod model;
+mod notify;
 mod output;
 mod pi_setup;
 mod icons;
@@ -139,6 +140,8 @@ pub struct Host {
     pi_stale: bool,
     /// The routines (Settings' and the timer's too); None only in the placeholder host.
     routines: Option<routines::Shared>,
+    /// Shows notifications (a routine's result); None only in the placeholder host.
+    notifier: Option<notify::Notifier>,
 }
 
 /// Something for the chat, wherever it is.
@@ -809,6 +812,29 @@ impl Host {
         });
     }
 
+    /// A click on one of Ailfred's notifications: its conversation comes into the chat as from
+    /// Recent; one that's gone (or none named) opens the chat as it is.
+    pub fn open_notified(&mut self, conversation: Option<String>) {
+        let Some(handle) = self.handle.clone() else { return };
+        std::thread::spawn(move || match notify::opening(&history::dir_now(), conversation.as_deref()) {
+            notify::Open::Conversation(loaded) => handle.update(move |host, _| host.show_loaded(*loaded)),
+            notify::Open::Chat => {
+                eprintln!("Ailfred: the notification's conversation is gone; the chat opens");
+                handle.update(|host, _| host.show_input_or_chat());
+            }
+        });
+    }
+
+    /// What macOS says of Ailfred's notifications, as learned: Settings shows it.
+    fn notifications_heard(&self, allowed: notify::Allowed) {
+        if let Some(ui) = &self.settings_ui {
+            ui.update(move |ui, tx| {
+                ui.notifications_heard(allowed != notify::Allowed::No);
+                tx.animated();
+            });
+        }
+    }
+
     fn show_loaded(&mut self, loaded: history::Loaded) {
         // A routine's run waiting to be read is read.
         if self.status.opened(&loaded.id) {
@@ -1088,7 +1114,9 @@ impl Host {
         }
         self.show_status();
         let (subtitle, body) = routines::notice(&routine, &finished, &title);
-        routines::notify(&subtitle, &body);
+        if let Some(notifier) = &self.notifier {
+            notifier.notify(notify::Notice { title: subtitle, body, conversation: id.clone() });
+        }
         self.routines_changed();
     }
 
@@ -1316,6 +1344,10 @@ impl Host {
                 if let Some(ui) = &self.settings_ui {
                     ui.update(|ui, _| ui.refresh_status());
                 }
+                // And macOS whether notifications are on (asking nothing).
+                if let Some(notifier) = &self.notifier {
+                    notifier.check();
+                }
             }
             Action::Quit => {
                 // Its discovery file goes with it.
@@ -1399,6 +1431,7 @@ fn host_init() -> Host {
         web_view_windows: web_view::Windows::default(),
         pi_stale: false,
         routines: None,
+        notifier: None,
     }
 }
 
@@ -1588,6 +1621,12 @@ fn main() {
             .options(chat_options),
         );
         let own = handle.clone();
+        // Ailfred's own notifications in a bundle (osascript outside one); what macOS says of
+        // them goes to Settings.
+        let notifier = {
+            let handle = handle.clone();
+            notify::Notifier::for_this_process(move |allowed| handle.update(move |host, _| host.notifications_heard(allowed)))
+        };
         // Conversations are written by a thread of their own; the list it keeps goes to the menu.
         let folder = history::dir_now();
         let writer = {
@@ -1646,12 +1685,20 @@ fn main() {
             web_view_windows: web_view::Windows::default(),
             pi_stale: false,
             routines: Some(host_routines.clone()),
+            notifier: Some(notifier),
         });
         // Runs on the main thread at the loop's first turn: the status item needs a running NSApp,
         // and runtime shortcut registration needs the host started.
         handle.update(move |host, _| {
             host.add_tray();
             host.register_saved_shortcuts();
+            // A click on a notification opens its conversation (main thread, in a bundle only).
+            let clicked = host.handle.clone();
+            notify::listen(move |conversation| {
+                if let Some(clicked) = &clicked {
+                    clicked.update(move |host, _| host.open_notified(conversation));
+                }
+            });
             if computer_control {
                 host.set_computer_control(true);
             }

@@ -1,7 +1,8 @@
 //! Settings › Routines: each routine's switch, schedule, next and last run, with Edit… and Run
 //! now; the editor (name, time, weekdays, model, budget, instructions) takes the whole window
 //! while open. Each change is kept as it's made. The routines run only with the connected apps
-//! on, which the section says when they're off.
+//! on, which the section says when they're off; it says so too when Ailfred's notifications are
+//! off in System Settings, with a way there.
 
 use ailfred_core::routine::schedule::{self, Local};
 use ailfred_core::routine::{self as core, Routine, Schedule, Weekdays};
@@ -161,6 +162,13 @@ impl SettingsUi {
     }
 }
 
+/// The button beside the line saying Ailfred's notifications are off.
+pub(super) const NOTIFICATIONS_BUTTON: &str = "Open System Settings…";
+
+/// What says Ailfred's notifications are off (macOS said so): a routine's result shows only in
+/// the menu bar.
+const NOTIFICATIONS_OFF: &str = "Notifications are off for Ailfred in System Settings.";
+
 /// What tells the user the routines don't run, while the connected apps are off.
 const OFF: &str = "Routines read your connected apps: turn Connected apps on for them to run.";
 
@@ -179,6 +187,11 @@ pub(super) fn section(s: &SettingsUi, k: &Kit, title: El) -> El {
     }
     if !s.connected_apps {
         section = section.child(text(OFF).key("routines-off").wrap().font(k.ty.small).color(k.c.text_weak));
+    }
+    if s.notifications_off {
+        let open = Button::new(NOTIFICATIONS_BUTTON).control_size(ControlSize::Small).on_press(|_: &mut SettingsUi| crate::open(crate::notify::SETTINGS_URL));
+        let line = text(NOTIFICATIONS_OFF).key("notifications-off").wrap().font(k.ty.small).color(k.c.text_weak).grow(1.0);
+        section = section.child(row().w_full().items_center().gap(8.0).child(line).child(open.build(k)));
     }
     for routine in &routines.list {
         let (edit, run) = (routine.id.clone(), routine.id.clone());
