@@ -13,6 +13,11 @@ its own window).
                                 7e3d2662b4b2ded3d350cbb6cb46db79d2fc2dd3)
    ```
 
+   After moving Rune to another commit, `scripts/check` fails (`tests/rune_patches.rs`) if
+   Rune's `[patch.crates-io]` list changed or a patch no longer applies. Copy Rune's list into
+   `Cargo.toml`, and bring that crate's family to the versions in Rune's own `Cargo.lock` with
+   `cargo update -p <crate> --precise <version>`.
+
 2. Install the Rust toolchain in `rust-toolchain.toml` (rustup picks it up by itself).
 3. Once per Mac, make the signing identity:
 
