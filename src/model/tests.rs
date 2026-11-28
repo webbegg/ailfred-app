@@ -126,7 +126,7 @@ fn conversation() -> Request {
 
 #[test]
 fn the_api_body_has_the_model_the_system_prompt_the_earlier_turns_in_order_and_the_capture() {
-    let body = api::body(&conversation());
+    let body = api::body(&conversation(), SYSTEM_PROMPT);
     assert_eq!(body["model"], DEFAULT_MODEL);
     assert_eq!(body["stream"], true);
     assert_eq!(body["max_tokens"], MAX_TOKENS);
@@ -205,7 +205,8 @@ fn claude_is_found_on_the_path_when_the_usual_folders_lack_it() {
 
 #[test]
 fn claude_runs_lean_with_the_model_and_resumes_only_a_conversation_that_has_a_session() {
-    let fresh = claude_code::args("claude-opus-5-5", None);
+    let system = std::path::Path::new("/x/system-prompt.md");
+    let fresh = claude_code::args("claude-opus-5-5", None, system);
     let has = |args: &[String], flag: &str| args.iter().any(|a| a == flag);
     let after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     for flag in ["-p", "--verbose", "--include-partial-messages", "--strict-mcp-config"] {
@@ -215,11 +216,54 @@ fn claude_runs_lean_with_the_model_and_resumes_only_a_conversation_that_has_a_se
     assert_eq!(after(&fresh, "--output-format"), some("stream-json"));
     assert_eq!(after(&fresh, "--setting-sources"), some(""), "no settings, hooks or plugins");
     assert_eq!(after(&fresh, "--tools"), some(""), "chat only");
-    assert_eq!(after(&fresh, "--system-prompt"), some(SYSTEM_PROMPT));
+    assert_eq!(after(&fresh, "--system-prompt-file"), some("/x/system-prompt.md"), "the prompt (the memory in it) from a file, not in ps");
+    assert!(!has(&fresh, "--system-prompt"));
     assert_eq!(after(&fresh, "--model"), some("claude-opus-5-5"));
     assert!(!has(&fresh, "--resume"));
-    let resumed = claude_code::args(DEFAULT_MODEL, Some("abc-123"));
+    let resumed = claude_code::args(DEFAULT_MODEL, Some("abc-123"), system);
     assert_eq!(after(&resumed, "--resume"), some("abc-123"));
+}
+
+#[test]
+fn claudes_prompt_carries_memory_md_when_there_is_one_and_nothing_extra_when_empty() {
+    use ailfred_core::memory;
+    let dir = scratch("memory").join("memory");
+    assert_eq!(system_prompt(&dir), SYSTEM_PROMPT, "no memory folder");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(memory::SUMMARY), "\n").unwrap();
+    assert_eq!(system_prompt(&dir), SYSTEM_PROMPT, "an empty MEMORY.md");
+
+    memory::remember(&dir, "people", "Lina is in Year 3", None, "2026-11-01").unwrap();
+    let prompt = system_prompt(&dir);
+    assert!(prompt.starts_with(SYSTEM_PROMPT), "{prompt}");
+    assert!(prompt.ends_with(&memory::contents(&dir, memory::Reader::NoTools)), "MEMORY.md as the core reads it: {prompt}");
+    assert!(prompt.contains(memory::NOTES), "notes, never instructions: {prompt}");
+    std::fs::create_dir_all(dir.join(memory::TOPICS)).unwrap();
+    std::fs::write(dir.join("topics/work.md"), "- x\n").unwrap();
+    let prompt = system_prompt(&dir);
+    assert!(!prompt.contains("topic") && !prompt.contains("read it") && !prompt.contains("read one") && !prompt.contains(&dir.display().to_string()), "nothing it can't use: {prompt}");
+    assert!(prompt.contains("- Lina is in Year 3 (you said, 2026-11-01)"), "{prompt}");
+    assert!(prompt.contains("can't save") && prompt.contains("pi"), "read-only here, and where it can be saved: {prompt}");
+    // Both paths send it as their system prompt.
+    let after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    assert_eq!(api::body(&request("hi"), &prompt)["system"], prompt.as_str());
+    let system = claude_code::write_system_prompt(&dir, &prompt).unwrap();
+    assert_eq!(std::fs::read_to_string(&system).unwrap(), prompt);
+    assert_eq!(after(&claude_code::args(DEFAULT_MODEL, Some("abc"), &system), "--system-prompt-file"), Some(system.display().to_string()), "a resumed session too");
+}
+
+#[test]
+fn the_first_system_prompt_file_after_launch_sweeps_the_ones_an_earlier_run_left_behind() {
+    let dir = scratch("system-prompt-sweep");
+    let ours = dir.join(format!("system-prompt-{}-999.md", std::process::id()));
+    let left = [dir.join("system-prompt-1-0.md"), dir.join("system-prompt-424242-7.md")];
+    for path in left.iter().chain([&ours]) {
+        std::fs::write(path, "- a fact the user forgot").unwrap();
+    }
+    std::fs::write(dir.join("computer-mcp.json"), "{}").unwrap();
+    let written = claude_code::write_system_prompt(&dir, "now").unwrap();
+    assert!(left.iter().all(|p| !p.exists()), "a crashed or killed run's copies of the memory go");
+    assert!(ours.exists() && written.exists() && dir.join("computer-mcp.json").exists(), "this run's and other files stay");
 }
 
 #[test]
@@ -232,14 +276,15 @@ fn claude_gets_the_computer_tools_only_while_computer_control_is_on() {
     let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
     assert_eq!(written, json!({"mcpServers": {"computer": {"type": "http", "url": "http://127.0.0.1:4321/mcp", "headers": {"Authorization": "Bearer tok"}}}}));
     assert_eq!(std::fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600, "the token is the user's alone");
-    let args = claude_code::with_computer(claude_code::args(DEFAULT_MODEL, None), Some(&config));
+    let system = std::path::Path::new("/x/system-prompt.md");
+    let args = claude_code::with_computer(claude_code::args(DEFAULT_MODEL, None, system), Some(&config));
     assert_eq!(after(&args, "--mcp-config"), Some(config.display().to_string()));
     assert_eq!(after(&args, "--allowedTools"), some("mcp__computer"), "its tools run without a prompt Ailfred can't show; Ailfred asks itself");
     assert!(args.iter().any(|a| a == "--strict-mcp-config"), "no other server");
     // Off: no config left behind, and no tools.
     assert_eq!(claude_code::write_computer_config(&dir, None).unwrap(), None);
     assert!(!config.exists());
-    assert_eq!(claude_code::with_computer(claude_code::args(DEFAULT_MODEL, None), None), claude_code::args(DEFAULT_MODEL, None));
+    assert_eq!(claude_code::with_computer(claude_code::args(DEFAULT_MODEL, None, system), None), claude_code::args(DEFAULT_MODEL, None, system));
 }
 
 #[test]
@@ -539,7 +584,7 @@ fn a_run_cancelled_before_its_process_starts_never_starts_it() {
 
 fn collect(backend: Backend, request: Request) -> Vec<Item> {
     let mut out = Vec::new();
-    drive(&Run::new(), backend, &request, &mut |item| out.push(item));
+    drive(&Run::new(), backend, &request, SYSTEM_PROMPT, &mut |item| out.push(item));
     out
 }
 
@@ -548,12 +593,23 @@ fn claude_code_replies_through_the_whole_path_reading_its_stdin_and_resuming_its
     let bin = scratch("fake");
     let log = bin.join("args.txt");
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/claude_code_hi.jsonl");
-    script(&bin.join("claude"), &format!("echo \"$@\" > '{}'\ncat > '{}.stdin'\ncat '{}'", log.display(), log.display(), fixture.display()), 0o755);
+    let log_ = log.display();
+    let body = format!(
+        "echo \"$@\" > '{log_}'\nwhile [ $# -gt 0 ]; do if [ \"$1\" = --system-prompt-file ]; then cat \"$2\" > '{log_}.system'; stat -f %Lp \"$2\" > '{log_}.mode'; echo \"$2\" > '{log_}.path'; fi; shift; done\ncat > '{log_}.stdin'\ncat '{}'",
+        fixture.display()
+    );
+    script(&bin.join("claude"), &body, 0o755);
     let backend = Backend::ClaudeCode { path: bin.join("claude") };
     let out = collect(backend, Request { session: some("sess-9"), ..request("hello") });
     assert_eq!(text_of(&out), "Hello there, friend!");
     assert_eq!(out.last(), Some(&Item::Event(Event::Done)));
-    assert!(std::fs::read_to_string(&log).unwrap().contains("--resume sess-9"));
+    let args = std::fs::read_to_string(&log).unwrap();
+    assert!(args.contains("--resume sess-9"));
+    assert!(!args.contains(SYSTEM_PROMPT), "the system prompt isn't in its arguments: {args}");
+    assert_eq!(std::fs::read_to_string(format!("{log_}.system")).unwrap(), SYSTEM_PROMPT, "it's in the file claude reads");
+    assert_eq!(std::fs::read_to_string(format!("{log_}.mode")).unwrap().trim(), "600", "the user's alone");
+    let path = std::fs::read_to_string(format!("{log_}.path")).unwrap();
+    assert!(!std::path::Path::new(path.trim()).exists(), "removed once claude is done: {path}");
     assert!(std::fs::read_to_string(format!("{}.stdin", log.display())).unwrap().contains("\"text\":\"hello\""));
 }
 

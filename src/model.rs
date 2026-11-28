@@ -2,6 +2,8 @@
 //! `ANTHROPIC_API_KEY`) Claude answers through the Messages API over `/usr/bin/curl`; without
 //! one, the installed Claude Code (`claude -p`) does, on the user's own login. Both stream the
 //! API's events, which [`stream`] turns into [`Event`]s. Neither runs tools: it's chat only.
+//! Both get the user's memory (`MEMORY.md`, `docs/memory.md`) in their system prompt, read as
+//! each message is sent, and can't change it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -167,12 +169,29 @@ impl Model for Claude {
     }
 }
 
-/// Runs `request` on `backend` in the calling thread, reporting to `sink`: `Done` or `Fail` ends
-/// it (unless `run` was cancelled, which ends it silently).
-fn drive(run: &Run, backend: Backend, request: &Request, sink: &mut dyn FnMut(Item)) {
+/// The system prompt with the user's memory in `memory` (its folder), read now: [`SYSTEM_PROMPT`]
+/// alone when nothing is remembered.
+pub fn system_prompt(memory: &Path) -> String {
+    let remembered = ailfred_core::memory::contents(memory, ailfred_core::memory::Reader::NoTools);
+    if remembered.is_empty() {
+        return SYSTEM_PROMPT.to_owned();
+    }
+    format!("{SYSTEM_PROMPT}\n\n{MEMORY_NOTE}\n\n{remembered}")
+}
+
+/// What Claude is told of the memory: no tools here, so `MEMORY.md` (as it follows) is all it
+/// gets, and it can't change it.
+const MEMORY_NOTE: &str = "What you remember about the user follows. Use it when it helps. It is all of the memory \
+you have here, and you can't save or change it: when the user asks you to remember or forget something, say that \
+pi (picked with the model picker beside Send) can, or that they can edit MEMORY.md themselves.";
+
+/// Runs `request` on `backend` with `system` as its system prompt in the calling thread,
+/// reporting to `sink`: `Done` or `Fail` ends it (unless `run` was cancelled, which ends it
+/// silently).
+fn drive(run: &Run, backend: Backend, request: &Request, system: &str, sink: &mut dyn FnMut(Item)) {
     match backend {
-        Backend::Api { key, .. } => api::run(run, &key, request, sink),
-        Backend::ClaudeCode { path } => claude_code::run(run, &path, &claude_code::private_dir_now(), request, sink),
+        Backend::Api { key, .. } => api::run(run, &key, request, system, sink),
+        Backend::ClaudeCode { path } => claude_code::run(run, &path, &claude_code::private_dir_now(), request, system, sink),
         Backend::Missing => sink(Item::Event(Event::Fail(errors::MISSING.into()))),
     }
 }
@@ -182,7 +201,11 @@ fn drive(run: &Run, backend: Backend, request: &Request, sink: &mut dyn FnMut(It
 pub fn start(request: Request, mut sink: impl FnMut(Item) + Send + 'static) -> Run {
     let run = Run::new();
     let own = run.clone();
-    std::thread::spawn(move || drive(&own, detect(), &request, &mut sink));
+    std::thread::spawn(move || {
+        // Read as it sends: what pi saved since shows in the next reply.
+        let system = system_prompt(&ailfred_core::memory::dir(&crate::history::app_dir_now()));
+        drive(&own, detect(), &request, &system, &mut sink)
+    });
     run
 }
 

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::json;
 
 use super::stream::Kind;
-use super::{Item, MAX_TOKENS, Request, Run, SYSTEM_PROMPT, errors, pump, title, user_content};
+use super::{Item, MAX_TOKENS, Request, Run, errors, pump, title, user_content};
 use crate::reply::Event;
 
 mod leftovers;
@@ -19,9 +19,10 @@ pub const URL: &str = "https://api.anthropic.com/v1/messages";
 pub const VERSION: &str = "2023-06-01";
 const CURL: &str = "/usr/bin/curl";
 
-/// The request's JSON body: the conversation's earlier turns, then the message.
-pub fn body(request: &Request) -> serde_json::Value {
-    body_with(request, SYSTEM_PROMPT, MAX_TOKENS)
+/// The request's JSON body: `system` as its system prompt, the conversation's earlier turns,
+/// then the message.
+pub fn body(request: &Request, system: &str) -> serde_json::Value {
+    body_with(request, system, MAX_TOKENS)
 }
 
 fn body_with(request: &Request, system: &str, max_tokens: u32) -> serde_json::Value {
@@ -91,9 +92,9 @@ pub fn config(key: &str, body_file: &Path) -> String {
     )
 }
 
-/// Answers `request` with the API, streaming into `sink`.
-pub fn run(run: &Run, key: &str, request: &Request, sink: &mut dyn FnMut(Item)) {
-    run_body(run, key, &body(request), sink);
+/// Answers `request` with the API and `system` as its system prompt, streaming into `sink`.
+pub fn run(run: &Run, key: &str, request: &Request, system: &str, sink: &mut dyn FnMut(Item)) {
+    run_body(run, key, &body(request, system), sink);
 }
 
 /// Asks for a title (`title_body`), streaming into `sink`.

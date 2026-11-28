@@ -10,6 +10,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 pub mod connections;
+mod memory;
+
+pub use memory::memory_tools;
 
 /// Where Ailfred's pi keeps its things.
 #[derive(Clone, Debug, PartialEq)]
@@ -252,14 +255,14 @@ pub fn pi_binary(real_home: &Path) -> Option<PathBuf> {
     managed.is_file().then_some(managed)
 }
 
-/// Ailfred's pi, ready to talk to, kept running: its folders under `data`, the user's sign-ins
-/// and default model from `real_home`'s `~/.pi/agent`. Runs their login shell once (for
-/// `PATH`), so not on the main thread.
-pub fn start(pi: &Path, data: &Path, real_home: &Path) -> io::Result<crate::pi::PiEngine> {
+/// Ailfred's pi, ready to talk to, kept running: its folders under `data`, the user's memory in
+/// `memory`, the user's sign-ins and default model from `real_home`'s `~/.pi/agent`. Runs their
+/// login shell once (for `PATH`), so not on the main thread.
+pub fn start(pi: &Path, data: &Path, memory: &Path, real_home: &Path) -> io::Result<crate::pi::PiEngine> {
     let layout = Layout::under(data);
     prepare(&layout, &real_home.join(".pi/agent"))?;
     let path = login_path(&std::env::var_os("PATH").unwrap_or_default());
-    let (pi, real_home, data) = (pi.to_owned(), real_home.to_owned(), data.to_owned());
+    let (pi, real_home, data, memory) = (pi.to_owned(), real_home.to_owned(), data.to_owned(), memory.to_owned());
     // With Composio's server in the mcp.json it reads, pi must have loaded the guard.
     let require = move || connections::required(&data);
     let make = move || {
@@ -267,6 +270,10 @@ pub fn start(pi: &Path, data: &Path, real_home: &Path) -> io::Result<crate::pi::
         // As computer control is now: on, its tools; off, none.
         if let Err(e) = computer_tools(&mut command, &layout, crate::computer::endpoint_now().as_ref()) {
             eprintln!("Ailfred: pi's computer tools couldn't be set up: {e}");
+        }
+        // The memory: always on for now.
+        if let Err(e) = memory_tools(&mut command, &layout, &memory) {
+            eprintln!("Ailfred: pi's memory couldn't be set up: {e}");
         }
         // The connected apps as Settings has them; their guard either way, first.
         if let Err(e) = connections::apply(&layout, connections::now()) {
@@ -315,15 +322,16 @@ impl PiState {
 }
 
 impl Pi {
-    /// Starts pi (`pi_binary`) with its folders under `data` and the user's setup in `real_home`.
-    pub fn start(pi: Option<PathBuf>, data: PathBuf, real_home: PathBuf) -> Pi {
+    /// Starts pi (`pi_binary`) with its folders under `data`, the user's memory in `memory` and
+    /// the user's setup in `real_home`.
+    pub fn start(pi: Option<PathBuf>, data: PathBuf, memory: PathBuf, real_home: PathBuf) -> Pi {
         let Some(pi) = pi else {
             return Pi::with(PiState::Failed("pi isn't installed (~/.pi/agent/bin/pi, or set AILFRED_PI).".into()));
         };
         let pi_ = Pi { data: Some(data.clone()), ..Pi::with(PiState::Starting(Vec::new())) };
         let state = pi_.state.clone();
         std::thread::spawn(move || {
-            let started = start(&pi, &data, &real_home).map_err(|e| {
+            let started = start(&pi, &data, &memory, &real_home).map_err(|e| {
                 eprintln!("Ailfred: pi couldn't start: {e}");
                 e.to_string()
             });
@@ -784,7 +792,7 @@ process.stdout.write(JSON.stringify(out));
     #[test]
     fn without_pi_a_message_fails_with_why() {
         use crate::model::{Item, Model};
-        let mut pi = Pi::start(None, PathBuf::new(), PathBuf::new());
+        let mut pi = Pi::start(None, PathBuf::new(), PathBuf::new(), PathBuf::new());
         let why = "pi isn't installed (~/.pi/agent/bin/pi, or set AILFRED_PI).";
         {
             let (s, rx) = sink();
@@ -916,7 +924,7 @@ process.stdout.write(JSON.stringify(out));
         let data = std::env::temp_dir().join("ailfred-real-pi");
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let pi = pi_binary(&home).expect("pi installed");
-        let mut engine = start(&pi, &data, &home).expect("pi starts");
+        let mut engine = start(&pi, &data, &data.join("memory"), &home).expect("pi starts");
         let (sink, rx) = channel();
         engine.send(prompt("Reply with exactly the word: pong"), sink);
         let mut got = Vec::new();
@@ -941,7 +949,7 @@ process.stdout.write(JSON.stringify(out));
         let data = std::env::temp_dir().join("ailfred-real-pi");
         let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         let pi = pi_binary(&home).expect("pi installed");
-        let mut engine = start(&pi, &data, &home).expect("pi starts");
+        let mut engine = start(&pi, &data, &data.join("memory"), &home).expect("pi starts");
         let (a, a_rx) = channel();
         engine.send(prompt("Run the shell command `sleep 6; echo ok` with your bash tool, then say what it printed."), a);
         let mut first = Vec::new();
@@ -971,5 +979,41 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(second.last(), Some(&Event::Done), "{second:?}");
         let text: String = second.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect();
         assert!(text.to_lowercase().contains("steered"), "{text}");
+    }
+
+    /// A fact told in one session is saved to the memory and used in the next one (Cmd+N): `cargo
+    /// test real_pi_remembers -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "talks to the real pi and its model"]
+    fn real_pi_remembers_a_fact_from_one_session_in_the_next() {
+        let data = scratch("real-pi-memory");
+        let memory = data.join("memory");
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let pi = pi_binary(&home).expect("pi installed");
+        let mut engine = start(&pi, &data, &memory, &home).expect("pi starts");
+        let reply = |engine: &mut crate::pi::PiEngine, text: &str| {
+            let (sink, rx) = channel();
+            engine.send(prompt(text), sink);
+            let mut got = Vec::new();
+            while let Ok(e) = rx.recv_timeout(Duration::from_secs(180)) {
+                let end = matches!(e, Event::Done | Event::Fail(_));
+                got.push(e);
+                if end {
+                    break;
+                }
+            }
+            eprintln!("{got:?}");
+            assert_eq!(got.last(), Some(&Event::Done), "{got:?}");
+            got.iter().filter_map(|e| if let Event::Text(t) = e { Some(t.as_str()) } else { None }).collect::<String>()
+        };
+        reply(&mut engine, "My daughter Lina goes to Riverside Primary School, in Year 3. Please remember that.");
+        let saved = std::fs::read_to_string(memory.join(ailfred_core::memory::SUMMARY)).unwrap_or_default();
+        eprintln!("MEMORY.md:\n{saved}");
+        assert!(saved.contains("Riverside"), "saved: {saved}");
+
+        engine.new_conversation(|| Ok(()));
+        // As a user would: the next message at once (it waits for pi's new session).
+        let text = reply(&mut engine, "Which school does my daughter go to? Answer in a few words.");
+        assert!(text.contains("Riverside"), "{text}");
     }
 }

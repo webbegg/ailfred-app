@@ -24,8 +24,8 @@ own window) with Claude. Words used here and in the UI: see `CONTEXT.md`.
 - Logic lives in plain types and functions without `Tx`, `Cx` or a window in their signature, so
   tests can call them; views only draw state and send events back.
 - A Cargo workspace: the app at the root, and `crates/ailfred-core` with what doesn't draw: the
-  conversation model (`reply.rs`), the engines (`pi.rs`, `mock_model.rs`), `spawn.rs` and
-  `turn.rs`. The core never depends on Rune or `objc2-*`; `main.rs` imports its modules, so
+  conversation model (`reply.rs`), the engines (`pi.rs`, `mock_model.rs`), `spawn.rs`,
+  `turn.rs` and the memory's format (`memory.rs`: read, remember, forget; `docs/memory.md`). The core never depends on Rune or `objc2-*`; `main.rs` imports its modules, so
   `crate::reply` and the rest read as before. UI state (text fields) stays in the app.
   `crates/ailfred-protocol` is the wire protocol later clients speak: the core's reply as AG-UI
   1.0 events and back, the commands, JSON Schemas and JSONL fixtures every client replays
@@ -40,6 +40,10 @@ own window) with Claude. Words used here and in the UI: see `CONTEXT.md`.
   the chat feeds its hub, its commands reach the chat through the `Host`.
 - `web_view.rs` (with `src/web_view/`) is the web view: a WKWebView window showing `web/`'s page, its
   bridge on the server's hub and command checks in-process, no HTTP (`docs/web-view.md`).
+- `pi_setup.rs` sets up Ailfred's own pi; `src/pi_setup/` holds the extensions it writes into
+  pi's agent folder (plain JavaScript, tested from cargo with `node`): the connected apps'
+  guard (`connections_guard.js`, `docs/connected-apps.md`), the memory (`memory.js`,
+  `docs/memory.md`) and the latest-screenshot one.
 - `main.rs` holds the `Host`: the windowless app that owns the overlay, the quick input, the chat
   window, the tray and the shortcuts, and routes the chat between side panel and window.
 - macOS-only calls (`objc2-*`) stay in small modules (`capture.rs`, `login.rs`, `screens.rs`,

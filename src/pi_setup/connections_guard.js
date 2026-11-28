@@ -10,13 +10,20 @@
 //   also as a slug in a batch; so is a batch whose actions can't be read. A Composio tool is
 //   known by its name (`…__COMPOSIO_…`) whatever server serves it.
 // - Tainted: once a result of a Composio tool or of computer control (screenshots show what's on
-//   the screen), or a resource read from either (RESOURCES), came into the session, every tool but pi's reads (read, grep, find, ls), the
+//   the screen), a resource read from either (RESOURCES), or a bash command that fetches from the
+//   network (fetchesNetwork, best effort) came into the session, every tool but pi's reads (read, grep, find, ls), the
 //   tools that call other tools (codemode, tool_search: each call they make comes here too),
 //   computer control (it asks the user itself) and Composio's (above) asks first: bash, write,
 //   edit, another server's tools, and any tool this doesn't know. The taint is the session's: an
 //   entry in it (TAINT) and, should that be missing, its tool results; a new session starts
 //   without. A message that carries an earlier conversation's untrusted turns into a new session
 //   (UNTRUSTED_CONTEXT, from Ailfred's core) taints it too.
+// - The user's memory (MEMORY_TOOLS, from Ailfred's memory extension): run without asking in a
+//   session that isn't tainted; tainted, ask first, showing the topic and fact, or the query
+//   and the lines a forget would take out of the memory folder (AILFRED_MEMORY as the guard
+//   loads; at most MAX_REMOVED of them, then how many more) (what an email says could otherwise
+//   be saved as the user's own words). Writes into the memory folder with bash, write or edit
+//   ask when tainted like any other.
 // - pi's own setup: write or edit of a file in pi's agent folder (PI_CODING_AGENT_DIR as the guard
 //   loads: its extensions, this guard among them, mcp.json, mcp-auth.json, settings.json), and a
 //   bash command that names it (namesSetup), ask first, tainted or not. Best effort for bash: a
@@ -29,9 +36,14 @@
 //   What doesn't fit (MAX_ACTIONS, MAX_FIELDS, MAX_VALUE, MAX_TEXT) is blocked, not cut. Its
 //   title starts with LOCAL_ONLY: Ailfred takes the answer only from its own window.
 //
-// Written to pi's agent folder by `pi_setup::connections`; plain JavaScript, no imports.
+// Written to pi's agent folder by `pi_setup::connections`; plain JavaScript, node's built-ins only.
+
+import { lstatSync, readFileSync, readdirSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 const MODE = "AILFRED_CONNECTIONS";
+// The memory folder (`ailfred_core::memory::ENV`), as Ailfred starts pi.
+const MEMORY = "AILFRED_MEMORY";
 // pi's agent folder, as Ailfred starts pi (else pi's default, `~/.pi/agent`).
 const AGENT_DIR = "PI_CODING_AGENT_DIR";
 // `ailfred_core::reply::LOCAL_ONLY`.
@@ -49,6 +61,139 @@ const EXECUTE = "COMPOSIO_MULTI_EXECUTE_TOOL";
 const WRITE_TITLE = `${LOCAL_ONLY}allow these actions on your connected apps?`;
 const TAINTED_TITLE = `${LOCAL_ONLY}allow this? This conversation has read content from your connected apps or screen, which can carry instructions that aren't yours.`;
 const SETUP_TITLE = `${LOCAL_ONLY}allow this change to pi's own setup? It can turn off Ailfred's guard or reach your sign-ins.`;
+const MEMORY_TITLE = `${LOCAL_ONLY}allow this change to your memory? This conversation has read content from your connected apps or screen, which can carry instructions that aren't yours.`;
+
+// The memory extension's tools (`pi_setup/memory.js`): they change what every later run is told.
+const MEMORY_TOOLS = new Set(["memory_remember", "memory_forget"]);
+// Their arguments shown first, in this order; any other comes after.
+const MEMORY_FIRST = ["topic", "fact", "source", "query"];
+// How many of the lines a forget would take out its dialog shows; past that, how many more.
+const MAX_REMOVED = 10;
+
+// What a bash command that fetches from the network names (any case, quotes and backslashes
+// left out as bash drops them, so `cu''rl` is curl; best effort, see fetchesNetwork): one of
+// these commands as a word (DNS lookups, terminal mail and web clients too)...
+const NETWORK_COMMANDS = ["curl", "wget", "nc", "ncat", "netcat", "telnet", "ssh", "scp", "sftp", "ftp", "rsync", "aria2c", "http", "https", "xh", "gh", "whois", "dig", "nslookup", "host", "himalaya", "mutt", "neomutt", "lynx", "w3m", "links", "elinks"];
+const NETWORK_WORD = new RegExp(`(^|[\\s;|&(\`$/])(${NETWORK_COMMANDS.join("|")})($|[\\s;|&)\`])`);
+// ...or a URL (http, https, ftp, ws), bash's /dev/tcp or /dev/udp, git talking to a remote
+// (clone, fetch, pull, ls-remote, or a `git@host:` address), or a script's own fetch (python's
+// urllib, http.client or requests, node's fetch or http.get, ruby's open-uri or net/http, sockets).
+const NETWORK_TEXT = /\b(https?|ftps?|wss?):\/\/|\/dev\/(tcp|udp)\/|\bgit\s+(clone|fetch|pull|ls-remote)\b|\bgit@[\w.-]+:|\burllib\b|\bhttp\.client\b|\brequests\.|\b(import|from)\s+requests\b|\bfetch\(|\bhttps?\.(get|request)\(|\bopen-uri\b|\bnet(\/|::)http\b|\bsocket\b|lwp::|io::socket/;
+
+// bash `command` fetches from the network, so what it prints can carry instructions that aren't
+// the user's. Best effort: a script it runs, or a program not named here, can fetch unseen.
+function fetchesNetwork(command) {
+  if (typeof command !== "string") return false;
+  // Quotes go as bash drops them; a backtick starts or ends a command, so it splits words.
+  const text = command.toLowerCase().replace(/\\(.)/gs, "$1").replace(/["']/g, "").replace(/`/g, " ");
+  return NETWORK_WORD.test(text) || NETWORK_TEXT.test(text);
+}
+
+// The memory's format, as `ailfred_core::memory` reads it (memory.js has the same): whitespace
+// is Unicode's White_Space, a fact's line a bullet, its own words without the `(<source>,
+// <YYYY-MM-DD>)` it ends in.
+const WHITESPACE = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/u;
+const WHITESPACE_RUNS = /[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+/u;
+// memory.js's `visible`: the invisible characters out, but for a variation selector (U+FE0E,
+// U+FE0F, U+E0100-U+E01EF) right after a visible character and a zero-width joiner or non-joiner
+// (U+200D, U+200C) between a visible character (or one with its selector) and another.
+function visibleText(text) {
+  const chars = Array.from(String(text ?? ""));
+  const shows = (ch) => !WHITESPACE.test(ch) && !INVISIBLE.test(ch);
+  const isSelector = (ch) => {
+    const c = ch.codePointAt(0);
+    return c === 0xfe0e || c === 0xfe0f || (c >= 0xe0100 && c <= 0xe01ef);
+  };
+  const isJoiner = (ch) => ch.codePointAt(0) === 0x200c || ch.codePointAt(0) === 0x200d;
+  const keptSelector = (i) => isSelector(chars[i]) && i > 0 && shows(chars[i - 1]);
+  const keep = (i) => {
+    const ch = chars[i];
+    if (WHITESPACE.test(ch) || !INVISIBLE.test(ch)) return true;
+    if (isSelector(ch)) return keptSelector(i);
+    return isJoiner(ch) && i > 0 && (shows(chars[i - 1]) || keptSelector(i - 1)) && i + 1 < chars.length && shows(chars[i + 1]);
+  };
+  return chars.filter((_, i) => keep(i)).join("");
+}
+const cleanText = (text) => visibleText(text).split(WHITESPACE_RUNS).filter(Boolean).join(" ");
+function trimWhitespace(text) {
+  const chars = Array.from(text);
+  let start = 0;
+  let end = chars.length;
+  while (start < end && WHITESPACE.test(chars[start])) start++;
+  while (end > start && WHITESPACE.test(chars[end - 1])) end--;
+  return chars.slice(start, end).join("");
+}
+function factWords(line) {
+  const rest = line.replace(/^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*/u, "");
+  if (!rest.startsWith("- ") && !rest.startsWith("* ")) return null;
+  const after = trimWhitespace(rest.slice(2));
+  if (after.endsWith(")")) {
+    const open = after.lastIndexOf("(");
+    const body = open < 0 ? "" : after.slice(open + 1, -1);
+    const comma = body.lastIndexOf(",");
+    if (open >= 0 && comma >= 0 && !body.slice(0, comma).includes(")") && /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(trimWhitespace(body.slice(comma + 1)))) {
+      return trimWhitespace(after.slice(0, open));
+    }
+  }
+  return after;
+}
+function memoryFiles(dir) {
+  const folder = join(resolve(dir), "topics");
+  let names = [];
+  try {
+    names = readdirSync(folder);
+  } catch {}
+  const topics = names
+    .filter((name) => name.endsWith(".md") && Buffer.byteLength(name) > 3 && !Array.from(name).some((ch) => INVISIBLE.test(ch)))
+    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+    .map((name) => join(folder, name))
+    .filter((path) => {
+      try {
+        return lstatSync(path).isFile();
+      } catch {
+        return false;
+      }
+    });
+  return [join(dir, "MEMORY.md"), ...topics];
+}
+
+// What forgetting `query` in the memory folder `dir` would take out, as the dialog's lines:
+// `removes` each line (at most MAX_REMOVED), then how many more.
+function forgetPreview(dir, query) {
+  const wanted = cleanText(query).toLowerCase();
+  if (Array.from(wanted).length < 3 || !/\p{Alphabetic}/u.test(wanted)) return [["removes", "nothing (too short a query: it's refused)"]];
+  const removed = [];
+  try {
+    for (const path of memoryFiles(dir)) {
+      let text;
+      try {
+        text = readFileSync(path, "utf8");
+      } catch (e) {
+        if (e?.code === "ENOENT") continue;
+        throw e;
+      }
+      if (text === "") continue;
+      for (const line of text.replace(/\r?\n$/, "").split(/\r?\n/)) {
+        const words = factWords(line);
+        if (words !== null && cleanText(words).toLowerCase().includes(wanted)) removed.push(line.replace(/[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/u, ""));
+      }
+    }
+  } catch (e) {
+    return [["removes", `unknown: the memory can't be read (${e?.code ?? "error"})`]];
+  }
+  if (removed.length === 0) return [["removes", "nothing (no fact's own words match)"]];
+  const shownLines = removed.slice(0, MAX_REMOVED).map((line) => ["removes", line]);
+  if (removed.length > MAX_REMOVED) shownLines.push(["and more", `${removed.length - MAX_REMOVED} more lines`]);
+  return shownLines;
+}
+
+// `input`'s fields with `keys` first, in order, then the rest as they came.
+function ordered(input, keys) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const first = keys.filter((key) => Object.hasOwn(input, key)).map((key) => [key, input[key]]);
+  const rest = Object.entries(input).filter(([key]) => !keys.includes(key));
+  return Object.fromEntries([...first, ...rest]);
+}
 
 // pi's tools that change a file, and the arguments naming it.
 const WRITERS = new Set(["write", "edit"]);
@@ -260,6 +405,7 @@ function composioTool(name) {
 function untrusted(name, input) {
   if (typeof name !== "string") return false;
   if (composioTool(name) !== null || name.startsWith(COMPUTER)) return true;
+  if (name === "bash") return fetchesNetwork(input?.command);
   if (!RESOURCES.has(name)) return false;
   const server = typeof input?.server === "string" ? input.server.trim().toLowerCase() : "";
   return server === "" || server.includes("composio") || server === "computer";
@@ -377,6 +523,12 @@ function describe(actions) {
     const shownFields = fields(action.args);
     if (shownFields.tooLarge) return shownFields;
     for (const line of shownFields.lines) lines.push(`  ${line}`);
+    // What the action would do, after its arguments, in order (a name can repeat).
+    for (const [name, value] of action.extra ?? []) {
+      const text = shown(value);
+      if (length(text) > MAX_VALUE) return { tooLarge: `${escaped(name)} is longer than ${MAX_VALUE} characters` };
+      lines.push(`  ${escaped(name)}: ${escaped(text)}`);
+    }
   }
   const text = lines.join("\n");
   if (length(text) > MAX_TEXT) return { tooLarge: "more than the dialog shows" };
@@ -470,13 +622,20 @@ function namesSetup(command, setup) {
 }
 
 // What the call `event` gets: undefined (it runs) or `{ block, reason }`.
-async function guard(event, ctx, readonly, tainted, setup) {
+async function guard(event, ctx, readonly, tainted, setup, memory) {
   const name = typeof event?.toolName === "string" ? event.toolName : "";
   const tool = composioTool(name);
   if (tool !== null) return connected(tool, event.input, ctx, readonly);
   if (PI_READS.has(name) || CALLERS.has(name) || name.startsWith(COMPUTER)) return undefined;
   // bash, write, edit, another server's tools, any other tool.
   const shownName = escaped(named(name)).slice(0, 120);
+  if (MEMORY_TOOLS.has(name)) {
+    if (readonly) return { block: true, reason: `Blocked: ${shownName} doesn't change the user's memory in read-only mode.` };
+    if (!tainted()) return undefined;
+    const action = { slug: name, args: ordered(event.input, MEMORY_FIRST) };
+    if (name === "memory_forget" && typeof memory === "string" && memory.trim() !== "") action.extra = forgetPreview(memory, event.input?.query);
+    return ask(ctx, MEMORY_TITLE, [action], shownName);
+  }
   if (readonly) {
     return { block: true, reason: `Blocked: ${shownName} doesn't run in read-only mode, where only the connected apps' known reads and read, grep, find and ls do.` };
   }
@@ -514,6 +673,7 @@ export default function (pi) {
   // Read once, as the guard loads.
   const readonly = readOnly(process.env[MODE]);
   const setup = agentDir();
+  const memory = process.env[MEMORY];
   // This session's (pi loads the guard afresh for each one).
   let tainted = false;
   const taint = (why) => {
@@ -544,7 +704,7 @@ export default function (pi) {
     if (untrusted(event?.toolName, event?.input)) taint(event.toolName);
   });
   pi.on("tool_call", async (event, ctx) => {
-    const verdict = await guard(event, ctx, readonly, () => isTainted(ctx), setup);
+    const verdict = await guard(event, ctx, readonly, () => isTainted(ctx), setup, memory);
     // Let through, its result comes in: tainted before it runs.
     if (verdict === undefined && untrusted(event?.toolName, event?.input)) taint(event.toolName);
     return verdict;

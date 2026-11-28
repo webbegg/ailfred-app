@@ -11,7 +11,7 @@ use std::process::Command;
 use serde_json::json;
 
 use super::stream::Kind;
-use super::{Item, Request, Run, SYSTEM_PROMPT, errors, pump, title, user_content};
+use super::{Item, Request, Run, errors, pump, title, user_content};
 use crate::reply::Event;
 
 /// The folders Claude Code lands in, then `PATH`'s (an app launched from Finder has a short
@@ -33,17 +33,59 @@ pub fn find() -> Option<PathBuf> {
     find_in(&candidate_dirs(&home, std::env::var_os("PATH").as_deref()))
 }
 
-/// `claude`'s arguments: lean, streaming, the model, and the session to continue.
-pub fn args(model: &str, session: Option<&str>) -> Vec<String> {
-    let mut args = lean(SYSTEM_PROMPT, model);
+/// `claude`'s arguments: lean, streaming, its system prompt read from the file `system` (given
+/// again with each run, so a resumed session gets the memory as it is now; a file, so the memory
+/// isn't in its arguments for `ps` to show), the model, and the session to continue.
+pub fn args(model: &str, session: Option<&str>, system: &Path) -> Vec<String> {
+    let mut args = lean(model);
+    args.extend(["--system-prompt-file".into(), system.display().to_string()]);
     if let Some(session) = session {
         args.extend(["--resume".into(), session.into()]);
     }
     args
 }
 
-/// Lean and streaming, with `system` as its prompt and `model` as its model.
-fn lean(system: &str, model: &str) -> Vec<String> {
+/// Writes `system` to a file of its own in `dir`, readable by the user only, for one run's
+/// `--system-prompt-file`. Where it is. A file that couldn't be written whole is removed. The
+/// first in `dir` since launch sweeps the ones an earlier run left (it crashed or was killed
+/// before removing them: copies of the memory, maybe of facts forgotten since).
+pub fn write_system_prompt(dir: &Path, system: &str) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    sweep_system_prompts(dir);
+    let path = dir.join(format!("system-prompt-{}-{}.md", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+    if let Err(e) = file.write_all(system.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// Once per `dir` since launch: removes the system prompt files there of other processes (ours
+/// are `system-prompt-<our pid>-<n>.md`, removed as each run ends).
+fn sweep_system_prompts(dir: &Path) {
+    static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut swept = SWEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if swept.iter().any(|d| d == dir) {
+        return;
+    }
+    swept.push(dir.to_owned());
+    let ours = format!("system-prompt-{}-", std::process::id());
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with("system-prompt-") && name.ends_with(".md") && !name.starts_with(&ours) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Lean and streaming, with `model` as its model.
+fn lean(model: &str) -> Vec<String> {
     [
         "-p",
         "--input-format",
@@ -57,8 +99,6 @@ fn lean(system: &str, model: &str) -> Vec<String> {
         "--strict-mcp-config",
         "--tools",
         "",
-        "--system-prompt",
-        system,
         "--model",
         model,
     ]
@@ -107,8 +147,8 @@ pub fn write_computer_config(dir: &Path, endpoint: Option<&crate::computer::serv
 
 /// The title call's arguments: lean, the cheap model, no session kept and none resumed.
 pub fn title_args(model: &str) -> Vec<String> {
-    let mut args = lean(title::SYSTEM_PROMPT, model);
-    args.push("--no-session-persistence".into());
+    let mut args = lean(model);
+    args.extend(["--system-prompt".into(), title::SYSTEM_PROMPT.into(), "--no-session-persistence".into()]);
     args
 }
 
@@ -157,16 +197,20 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
-/// Answers `request` with Claude Code at `claude`, run from `dir`, streaming into `sink`.
-pub fn run(run: &Run, claude: &Path, dir: &Path, request: &Request, sink: &mut dyn FnMut(Item)) {
-    let mut args = args(&request.model, request.session.as_deref());
-    if ensure_private_dir(dir).is_ok() {
-        match write_computer_config(dir, crate::computer::endpoint_now().as_ref()) {
-            Ok(config) => args = with_computer(args, config.as_deref()),
-            Err(e) => eprintln!("Ailfred: Claude Code's computer tools couldn't be set up: {e}"),
-        }
+/// Answers `request` with Claude Code at `claude`, run from `dir` with `system` as its system
+/// prompt, streaming into `sink`.
+pub fn run(run: &Run, claude: &Path, dir: &Path, request: &Request, system: &str, sink: &mut dyn FnMut(Item)) {
+    let file = match ensure_private_dir(dir).and_then(|()| write_system_prompt(dir, system)) {
+        Ok(file) => file,
+        Err(e) => return sink(Item::Event(Event::Fail(errors::not_started(Kind::Cli, &e)))),
+    };
+    let mut args = args(&request.model, request.session.as_deref(), &file);
+    match write_computer_config(dir, crate::computer::endpoint_now().as_ref()) {
+        Ok(config) => args = with_computer(args, config.as_deref()),
+        Err(e) => eprintln!("Ailfred: Claude Code's computer tools couldn't be set up: {e}"),
     }
     run_with(run, claude, dir, args, request, sink);
+    let _ = std::fs::remove_file(&file);
 }
 
 /// Asks for a title (`title_args`), streaming into `sink`.
