@@ -130,13 +130,22 @@ Settings shows each routine's next run and its last one: when, the outcome and t
   top. Opening that conversation (from there or from Recent) clears both.
 - **A notification**, Ailfred's own (`src/notify.rs`, UserNotifications'
   `UNUserNotificationCenter`): the conversation's title and how it went, with the default
-  sound, its `userInfo` carrying the conversation's id (`conversation`). Clicking it opens that
-  conversation in the chat, as Recent does; one deleted since opens the chat. It shows as a
-  banner even while Ailfred is in front. macOS asks the user (alerts and sounds) the first time
-  one is due, never at launch. Turned down, or off later in System Settings › Notifications,
-  nothing is shown (the menu bar's mark still leads to it), and Settings › Routines says
-  "Notifications are off for Ailfred in System Settings." with a button to that pane; Settings
-  asks macOS again (without prompting) each time it opens.
+  sound, posted under the conversation's id and its `userInfo` carrying it (`conversation`).
+  Clicking it opens that conversation in the chat, as Recent does; one deleted since opens the
+  chat; dismissing it opens nothing. Ailfred is the notification centre's delegate before it
+  finishes launching, so a click that launches it opens the conversation too. Opening a
+  conversation (from a click or Recent) takes its notification out of Notification Center. It
+  shows as a banner even while Ailfred is in front. macOS asks the user (alerts and sounds) the
+  first time one is due, never at launch, one question at a time: notices due while it asks
+  wait for the answer and show if it's yes. Turned down, or off later in System Settings ›
+  Notifications, nothing is shown (the menu bar's mark still leads to it), and Settings ›
+  Routines says "Notifications are off for Ailfred in System Settings." with a button to that
+  pane; Settings asks macOS again (without prompting) each time it opens or comes to the front,
+  so the line goes once they're on. Provisional permission counts as on.
+- **When asking fails** (macOS answers with an error, as for an unsigned or ad-hoc bundle):
+  that's not the user turning them down, so Settings says nothing of it; the notice, and every
+  one after it that run, goes through `osascript` (below), and macOS isn't asked again until
+  Ailfred restarts.
 - **Outside a bundle** (`cargo run`, the tests): the framework throws in a process that isn't
   an `.app` with a bundle id (`NSBundle.mainBundle`), so it's never touched there, and the
   notification goes through `osascript -e 'display notification …'` instead, shown as Script

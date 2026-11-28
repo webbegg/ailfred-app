@@ -829,13 +829,24 @@ impl Host {
     fn notifications_heard(&self, allowed: notify::Allowed) {
         if let Some(ui) = &self.settings_ui {
             ui.update(move |ui, tx| {
-                ui.notifications_heard(allowed != notify::Allowed::No);
+                ui.notifications_heard(allowed);
                 tx.animated();
             });
         }
     }
 
+    /// Asks macOS whether Ailfred's notifications are on (no prompt): Settings hears it.
+    pub fn check_notifications(&self) {
+        if let Some(notifier) = &self.notifier {
+            notifier.check();
+        }
+    }
+
     fn show_loaded(&mut self, loaded: history::Loaded) {
+        // Its notification, if one's still in Notification Center, is read too.
+        if let Some(notifier) = &self.notifier {
+            notifier.opened(&loaded.id);
+        }
         // A routine's run waiting to be read is read.
         if self.status.opened(&loaded.id) {
             if let Some(tray) = &mut self.tray {
@@ -1345,9 +1356,7 @@ impl Host {
                     ui.update(|ui, _| ui.refresh_status());
                 }
                 // And macOS whether notifications are on (asking nothing).
-                if let Some(notifier) = &self.notifier {
-                    notifier.check();
-                }
+                self.check_notifications();
             }
             Action::Quit => {
                 // Its discovery file goes with it.
@@ -1534,6 +1543,10 @@ fn main() {
     // stable build run from target/ (or a dev build copied into a bundle) shows in the log.
     let product = settings::product();
     eprintln!("Ailfred: {} build ({}), files in {}, in a bundle: {installed}", product.channel().as_str(), product.id(), product.folder());
+    // Ailfred is UserNotifications' delegate before the app finishes launching (Apple's rule), so
+    // a click on a notification that launched it opens its conversation too, once the host is
+    // there (`notify::on_click`).
+    notify::listen();
     // accessory: no Dock icon and no activation at launch.
     rune::run_windows_with(RunOptions { accessory: true }, move |_displays| {
         let mut app = App::new(AppSpec::new("Ailfred", (1.0, 1.0), host_init, host_view)).windowless().on_open_url(on_link);
@@ -1597,7 +1610,7 @@ fn main() {
         let host_routines = routines.clone();
         let hidden = WindowOptions { visible: false, resizable: false, min_size: Some((0.0, 0.0)), ..Default::default() };
         let (settings_ui, settings_window) = app.window(
-            WindowSpec::new("settings", AppSpec::new("Ailfred Settings", settings_ui::SIZE, SettingsUi::placeholder, settings_ui::view))
+            WindowSpec::from_app("settings", App::new(AppSpec::new("Ailfred Settings", settings_ui::SIZE, SettingsUi::placeholder, settings_ui::view)).on_focus(settings_ui::on_focus))
                 .state(ui)
                 .options(hidden),
         );
@@ -1625,7 +1638,8 @@ fn main() {
         // them goes to Settings.
         let notifier = {
             let handle = handle.clone();
-            notify::Notifier::for_this_process(move |allowed| handle.update(move |host, _| host.notifications_heard(allowed)))
+            let main = handle.clone();
+            notify::Notifier::for_this_process(move |allowed| handle.update(move |host, _| host.notifications_heard(allowed)), move |job| main.update(move |_, _| job()))
         };
         // Conversations are written by a thread of their own; the list it keeps goes to the menu.
         let folder = history::dir_now();
@@ -1692,9 +1706,10 @@ fn main() {
         handle.update(move |host, _| {
             host.add_tray();
             host.register_saved_shortcuts();
-            // A click on a notification opens its conversation (main thread, in a bundle only).
+            // A click on a notification opens its conversation (in a bundle only), one that
+            // launched Ailfred too.
             let clicked = host.handle.clone();
-            notify::listen(move |conversation| {
+            notify::on_click(move |conversation| {
                 if let Some(clicked) = &clicked {
                     clicked.update(move |host, _| host.open_notified(conversation));
                 }

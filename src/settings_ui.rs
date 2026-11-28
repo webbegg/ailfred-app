@@ -311,9 +311,9 @@ impl SettingsUi {
     pub fn routines_changed(&mut self) {}
 
     /// What macOS says of Ailfred's notifications, as last heard (`notify`): turned off in
-    /// System Settings, Routines says so.
-    pub fn notifications_heard(&mut self, allowed: bool) {
-        self.notifications_off = !allowed;
+    /// System Settings, Routines says so (not when asking failed: that's no answer of the user's).
+    pub fn notifications_heard(&mut self, allowed: crate::notify::Allowed) {
+        self.notifications_off = allowed == crate::notify::Allowed::No;
     }
 
     fn toggle_reduce_motion(&mut self) {
@@ -367,6 +367,15 @@ fn kit(dark: bool) -> &'static Kit {
     static DARK: OnceLock<Kit> = OnceLock::new();
     static LIGHT: OnceLock<Kit> = OnceLock::new();
     if dark { DARK.get_or_init(|| Kit::neutral(true)) } else { LIGHT.get_or_init(|| Kit::neutral(false)) }
+}
+
+/// Settings' window came to the front (back from System Settings, say): macOS is asked again
+/// whether Ailfred's notifications are on (no prompt), so the line saying they're off goes once
+/// they're turned on.
+pub fn on_focus(s: &mut SettingsUi, focused: bool, _: &mut Tx) {
+    if focused && let Some(host) = &s.host {
+        host.update(|host, _| host.check_notifications());
+    }
 }
 
 pub fn view(s: &SettingsUi, cx: &mut Cx<SettingsUi>) -> El {
@@ -1003,16 +1012,25 @@ mod tests {
             s.shortcut_notice(which, None, notice.into());
         }
         s.error = Some("Couldn't save the key in the Keychain: The user name or passphrase you entered is not correct.".into());
-        s.notifications_heard(false);
+        s.notifications_heard(crate::notify::Allowed::No);
         let mut rt = frames(s);
         assert_eq!(text_of(&rt, "notifications-off").as_deref(), Some("Notifications are off for Ailfred in System Settings."));
         assert!(button(&rt, routines::NOTIFICATIONS_BUTTON), "a way to turn them on");
         inside(&rt);
         let low = shown(&rt).iter().filter(|e| e.key.is_some() || !e.role.is_empty()).filter(|e| e.rect[3] < SIZE.1 - 1.0).map(|e| e.rect[1] + e.rect[3]).fold(0.0, f32::max);
         assert!(low + 24.0 <= SIZE.1, "the lowest ends at {low}");
-        rt.update(|s, _| s.notifications_heard(true));
+        rt.update(|s, _| s.notifications_heard(crate::notify::Allowed::Yes));
         rt.frame(1.0 / 60.0);
         assert_eq!(text_of(&rt, "notifications-off"), None, "turned on there, the line goes");
+    }
+
+    #[test]
+    fn notifications_macos_couldnt_ask_for_dont_say_theyre_off_in_system_settings() {
+        for allowed in [crate::notify::Allowed::Failed, crate::notify::Allowed::NotAsked] {
+            let mut s = routines_ui(true);
+            s.notifications_heard(allowed);
+            assert_eq!(text_of(&frames(s), "notifications-off"), None, "{allowed:?}: the user turned nothing off");
+        }
     }
 
     #[test]

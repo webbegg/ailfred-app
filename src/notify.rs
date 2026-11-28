@@ -1,8 +1,9 @@
 //! Ailfred's notifications (`docs/routines.md`, Delivery): a routine's result, shown as Ailfred's
 //! own through UserNotifications (`UNUserNotificationCenter`) in the bundled app, its click
 //! opening that conversation in the chat. macOS asks the user the first time one is due
-//! ([`Notifier::notify`]), never at launch; turned down, nothing shows and Settings › Routines
-//! says so ([`Notifier`]'s `heard`).
+//! ([`Notifier::notify`]), one question at a time, never at launch; turned down, nothing shows
+//! and Settings › Routines says so ([`Notifier`]'s `heard`); asking failed (an unsigned
+//! bundle), that run's notices go through `osascript`.
 //!
 //! The framework throws in a process that isn't an `.app` with a bundle id (`cargo run`, the
 //! tests), so there ([`bundled`] false) it's never touched and a notice goes through
@@ -16,11 +17,11 @@ use std::sync::{Arc, Mutex, Once};
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
-use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, define_class, msg_send};
-use objc2_foundation::{NSBundle, NSDictionary, NSError, NSObject, NSObjectProtocol, NSString};
+use objc2::{AllocAnyThread, MainThreadMarker, define_class, msg_send};
+use objc2_foundation::{NSArray, NSBundle, NSDictionary, NSError, NSObject, NSObjectProtocol, NSString};
 use objc2_user_notifications::{
-    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification, UNNotificationPresentationOptions, UNNotificationRequest,
-    UNNotificationResponse, UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent, UNNotification, UNNotificationDefaultActionIdentifier, UNNotificationPresentationOptions,
+    UNNotificationRequest, UNNotificationResponse, UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
 #[cfg(test)]
@@ -47,80 +48,156 @@ pub enum Allowed {
     Yes,
     /// Turned down, or turned off in System Settings.
     No,
+    /// Asking failed: macOS gave an error, not the user's answer (an unsigned or ad-hoc bundle
+    /// can't ask). That run's notices go through `osascript`, and macOS isn't asked again.
+    Failed,
 }
+
+/// What asking came to: whether the user allowed it, or macOS's error (no answer of theirs).
+pub type Asked = Result<bool, String>;
 
 /// macOS's notification centre for this app (UserNotifications'; a stand-in in tests). Its
 /// answers may come on any thread.
 pub trait Center: Send + Sync {
     /// What the user said so far; asks nothing.
     fn allowed(&self, answer: Box<dyn FnOnce(Allowed) + Send>);
-    /// Asks the user (alerts and sound): whether they allowed it.
-    fn ask(&self, answer: Box<dyn FnOnce(bool) + Send>);
-    /// Shows `notice` as Ailfred's.
+    /// Asks the user (alerts and sound): whether they allowed it, or why asking failed.
+    fn ask(&self, answer: Box<dyn FnOnce(Asked) + Send>);
+    /// Shows `notice` as Ailfred's, under its conversation's id.
     fn post(&self, notice: &Notice);
+    /// Takes the notification about `conversation` out of Notification Center, if it's there.
+    fn remove(&self, conversation: &str);
 }
 
 type Script = Arc<dyn Fn(&Notice) + Send + Sync>;
 type Heard = Arc<dyn Fn(Allowed) + Send + Sync>;
+/// Runs a job on the main thread (through the app's loop; at once in tests).
+pub type Main = Arc<dyn Fn(Box<dyn FnOnce() + Send>) + Send + Sync>;
+
+/// Asking macOS, as it goes this run.
+#[derive(Default)]
+struct Asking {
+    /// macOS is asking: the notices due meanwhile, shown (or not) on its answer.
+    waiting: Option<Vec<Notice>>,
+    /// Asking failed this run: notices go through the script, and macOS isn't asked again.
+    failed: bool,
+}
 
 /// Shows notices: through `center` (None outside an app bundle: through `script`), telling
-/// `heard` what the user said each time it's learned.
+/// `heard` what the user said each time it's learned; macOS's answers are handled on the main
+/// thread (`main`).
 #[derive(Clone)]
 pub struct Notifier {
     center: Option<Arc<dyn Center>>,
     script: Script,
     heard: Heard,
+    main: Main,
+    asking: Arc<Mutex<Asking>>,
 }
 
 impl Notifier {
-    pub fn new(center: Option<Arc<dyn Center>>, script: Script, heard: Heard) -> Notifier {
-        Notifier { center, script, heard }
+    pub fn new(center: Option<Arc<dyn Center>>, script: Script, heard: Heard, main: Main) -> Notifier {
+        Notifier { center, script, heard, main, asking: Arc::default() }
     }
 
     /// This process's: UserNotifications in an app bundle, `osascript` outside one.
-    pub fn for_this_process(heard: impl Fn(Allowed) + Send + Sync + 'static) -> Notifier {
+    pub fn for_this_process(heard: impl Fn(Allowed) + Send + Sync + 'static, main: impl Fn(Box<dyn FnOnce() + Send>) + Send + Sync + 'static) -> Notifier {
         let center = bundled().then(|| Arc::new(Native) as Arc<dyn Center>);
         eprintln!("Ailfred: notifications through {}", if center.is_some() { "UserNotifications" } else { "osascript (not an app bundle)" });
-        Notifier::new(center, Arc::new(run_script), Arc::new(heard))
+        Notifier::new(center, Arc::new(run_script), Arc::new(heard), Arc::new(main))
     }
 
     /// Shows `notice`: allowed, as Ailfred's; never asked, once macOS has asked and the user
-    /// allowed it; turned down, not at all.
+    /// allowed it; turned down, not at all; asking failed, through the script.
     pub fn notify(&self, notice: Notice) {
         let Some(center) = self.center.clone() else {
             (self.script)(&notice);
             return;
         };
-        let heard = self.heard.clone();
-        let asking = center.clone();
+        let this = self.clone();
         center.allowed(Box::new(move |allowed| match allowed {
             Allowed::Yes => {
-                heard(Allowed::Yes);
-                asking.post(&notice);
+                (this.heard)(Allowed::Yes);
+                this.post(&notice);
             }
             Allowed::No => {
                 eprintln!("Ailfred: notifications are off for Ailfred in System Settings; none shown");
-                heard(Allowed::No);
+                (this.heard)(Allowed::No);
             }
-            Allowed::NotAsked => {
-                let center = asking.clone();
-                asking.ask(Box::new(move |yes| {
-                    eprintln!("Ailfred: notifications {}", if yes { "allowed" } else { "turned down" });
-                    heard(if yes { Allowed::Yes } else { Allowed::No });
-                    if yes {
-                        center.post(&notice);
-                    }
-                }));
-            }
+            Allowed::NotAsked | Allowed::Failed => this.ask(notice),
         }));
     }
 
-    /// Tells `heard` what the user said, asking nothing (Settings opening); nothing outside a
-    /// bundle.
+    fn post(&self, notice: &Notice) {
+        if let Some(center) = &self.center {
+            center.post(notice);
+        }
+    }
+
+    /// Never asked: macOS asks, one question at a time, `notice` waiting for the answer with any
+    /// due meanwhile; asking failed this run, it goes through the script.
+    fn ask(&self, notice: Notice) {
+        let Some(center) = self.center.clone() else { return };
+        {
+            let mut asking = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+            if asking.failed {
+                drop(asking);
+                (self.script)(&notice);
+                return;
+            }
+            if let Some(waiting) = &mut asking.waiting {
+                waiting.push(notice);
+                return;
+            }
+            asking.waiting = Some(vec![notice]);
+        }
+        let this = self.clone();
+        center.ask(Box::new(move |asked| {
+            let main = this.main.clone();
+            main(Box::new(move || this.answered(asked)));
+        }));
+    }
+
+    /// macOS's answer, on the main thread: the notices waiting show (allowed), go (turned down),
+    /// or go through the script (asking failed).
+    fn answered(&self, asked: Asked) {
+        let waiting = {
+            let mut asking = self.asking.lock().unwrap_or_else(|e| e.into_inner());
+            asking.failed |= asked.is_err();
+            asking.waiting.take().unwrap_or_default()
+        };
+        match asked {
+            Ok(true) => {
+                eprintln!("Ailfred: notifications allowed");
+                (self.heard)(Allowed::Yes);
+                waiting.iter().for_each(|notice| self.post(notice));
+            }
+            Ok(false) => {
+                eprintln!("Ailfred: notifications turned down");
+                (self.heard)(Allowed::No);
+            }
+            Err(error) => {
+                eprintln!("Ailfred: asking for notifications failed ({error}); through osascript until Ailfred restarts");
+                (self.heard)(Allowed::Failed);
+                waiting.iter().for_each(|notice| (self.script)(notice));
+            }
+        }
+    }
+
+    /// Tells `heard` what the user said, asking nothing (Settings opening or coming to the
+    /// front); nothing outside a bundle.
     pub fn check(&self) {
         if let Some(center) = &self.center {
             let heard = self.heard.clone();
             center.allowed(Box::new(move |allowed| heard(allowed)));
+        }
+    }
+
+    /// `conversation` was opened in the chat: its notification, read, goes from Notification
+    /// Center.
+    pub fn opened(&self, conversation: &str) {
+        if let Some(center) = &self.center {
+            center.remove(conversation);
         }
     }
 }
@@ -213,20 +290,23 @@ impl Center for Native {
             answer(match status {
                 UNAuthorizationStatus::NotDetermined => Allowed::NotAsked,
                 UNAuthorizationStatus::Denied => Allowed::No,
+                // Authorized, and Provisional (quietly, straight into Notification Center) and
+                // Ephemeral (an App Clip's) too: macOS shows them, so they count as allowed.
                 _ => Allowed::Yes,
             });
         });
         UNUserNotificationCenter::currentNotificationCenter().getNotificationSettingsWithCompletionHandler(&block);
     }
 
-    fn ask(&self, answer: Box<dyn FnOnce(bool) + Send>) {
+    fn ask(&self, answer: Box<dyn FnOnce(Asked) + Send>) {
         let answer = once(answer);
         let block = RcBlock::new(move |granted: Bool, error: *mut NSError| {
             // SAFETY: null or a valid error for the call.
-            if let Some(error) = unsafe { error.as_ref() } {
-                eprintln!("Ailfred: asking for notifications failed: {}", error.localizedDescription());
-            }
-            answer(granted.as_bool());
+            let error = unsafe { error.as_ref() }.map(|error| error.localizedDescription().to_string());
+            answer(match error {
+                Some(error) if !granted.as_bool() => Err(error),
+                _ => Ok(granted.as_bool()),
+            });
         });
         UNUserNotificationCenter::currentNotificationCenter().requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound, &block);
     }
@@ -248,17 +328,74 @@ impl Center for Native {
         });
         UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&request, Some(&done));
     }
+
+    fn remove(&self, conversation: &str) {
+        let ids = NSArray::from_retained_slice(&[NSString::from_str(conversation)]);
+        UNUserNotificationCenter::currentNotificationCenter().removeDeliveredNotificationsWithIdentifiers(&ids);
+    }
 }
 
-struct Ivars {
-    on_click: Box<dyn Fn(Option<String>) + Send + Sync>,
+/// What a click is handed to: the conversation it's about (None: it named none).
+type OnClick = Arc<dyn Fn(Option<String>) + Send + Sync>;
+
+/// Where clicks go: to the app's handler once it has one ([`on_click`]), and until then they
+/// wait (a click that launched Ailfred comes before its host is made).
+#[derive(Default)]
+struct Clicks {
+    to: Option<OnClick>,
+    waiting: Vec<Option<String>>,
+}
+
+impl Clicks {
+    /// A click about `conversation`: the handler to hand it to, or None: it waits.
+    fn click(&mut self, conversation: Option<String>) -> Option<(OnClick, Option<String>)> {
+        match &self.to {
+            Some(to) => Some((to.clone(), conversation)),
+            None => {
+                self.waiting.push(conversation);
+                None
+            }
+        }
+    }
+
+    /// From now on clicks go to `to`: it's handed back with the ones that waited.
+    fn connect(&mut self, to: OnClick) -> (OnClick, Vec<Option<String>>) {
+        self.to = Some(to.clone());
+        (to, std::mem::take(&mut self.waiting))
+    }
+}
+
+static CLICKS: Mutex<Clicks> = Mutex::new(Clicks { to: None, waiting: Vec::new() });
+
+/// A click on one of Ailfred's notifications, about `conversation`.
+fn clicked(conversation: Option<String>) {
+    let to = CLICKS.lock().unwrap_or_else(|e| e.into_inner()).click(conversation);
+    if let Some((to, conversation)) = to {
+        to(conversation);
+    }
+}
+
+/// From now on a click on one of Ailfred's notifications calls `on_click` with its conversation
+/// (None: it named none), from any thread; clicks that came before (one that launched Ailfred)
+/// are handed to it now. They come only once [`listen`] made Ailfred the delegate.
+pub fn on_click(on_click: impl Fn(Option<String>) + Send + Sync + 'static) {
+    let (to, waiting) = CLICKS.lock().unwrap_or_else(|e| e.into_inner()).connect(Arc::new(on_click));
+    for conversation in waiting {
+        to(conversation);
+    }
+}
+
+/// Whether a response's `action` opens its conversation: a click on the notification itself
+/// (the default action), not dismissing it.
+fn opens(action: &NSString) -> bool {
+    // SAFETY: UserNotifications' constant string.
+    action == unsafe { UNNotificationDefaultActionIdentifier }
 }
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements, and `Delegate` doesn't implement Drop.
     #[unsafe(super(NSObject))]
     #[name = "AilfredNotificationDelegate"]
-    #[ivars = Ivars]
     struct Delegate;
 
     unsafe impl NSObjectProtocol for Delegate {}
@@ -270,35 +407,42 @@ define_class!(
             done.call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List | UNNotificationPresentationOptions::Sound,));
         }
 
-        /// Clicked: its conversation opens.
+        /// Clicked: its conversation opens (dismissed: nothing does).
         #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
         fn did_receive(&self, _center: &UNUserNotificationCenter, response: &UNNotificationResponse, done: &DynBlock<dyn Fn()>) {
-            let info = response.notification().request().content().userInfo();
-            let conversation = conversation_in(&info);
+            let opening = opens(&response.actionIdentifier());
+            let conversation = conversation_in(&response.notification().request().content().userInfo());
+            // UserNotifications hears back first, whatever the click does after.
+            done.call(());
+            if !opening {
+                return;
+            }
             // Never a panic into UserNotifications.
             let _ = std::io::Write::write_all(&mut std::io::stderr(), format!("Ailfred: a notification was clicked ({conversation:?})\n").as_bytes());
-            (self.ivars().on_click)(conversation);
-            done.call(());
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clicked(conversation))).is_err() {
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), b"Ailfred: opening a clicked notification panicked\n");
+            }
         }
     }
 );
 
-/// From now on, a click on one of Ailfred's notifications calls `on_click` with its
-/// conversation (None: it named none), and they show while Ailfred is in front. Once, on the
-/// main thread, in a bundled app only (elsewhere it does nothing).
-pub fn listen(on_click: impl Fn(Option<String>) + Send + Sync + 'static) {
+/// Makes Ailfred UserNotifications' delegate: a click on one of its notifications goes to
+/// [`on_click`]'s handler (waiting for one), and they show while Ailfred is in front. Call it on
+/// the main thread before the app finishes launching (before its run loop starts), so a click
+/// that launched Ailfred reaches it too. Once, in a bundled app only (elsewhere it does nothing).
+pub fn listen() {
     static ONCE: Once = Once::new();
     if MainThreadMarker::new().is_none() || !bundled() {
         return;
     }
     ONCE.call_once(|| {
         let delegate: Retained<Delegate> = {
-            let this = Delegate::alloc().set_ivars(Ivars { on_click: Box::new(on_click) });
+            let this = Delegate::alloc().set_ivars(());
             // SAFETY: NSObject's plain initializer.
             unsafe { msg_send![super(this), init] }
         };
         UNUserNotificationCenter::currentNotificationCenter().setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        // The centre keeps it weakly: it lives as long as the app.
-        std::mem::forget(delegate);
+        // The centre holds its delegate weakly: this one is kept for the app's life.
+        let _kept_for_the_apps_life = Retained::into_raw(delegate);
     });
 }
