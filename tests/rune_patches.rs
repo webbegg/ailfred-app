@@ -5,13 +5,16 @@
 //! the app's drift apart.
 
 /// `[patch.crates-io]`'s entries as `(crate, path)`, sorted. Every entry must be a one-line
-/// `name = { path = "…" }`.
+/// `name = { path = "…" }` under that exact header; any other spelling of a crates.io patch
+/// table (`[patch.crates-io.naga]`, `[patch."crates-io"]`) panics rather than drop its patches.
 fn patches(manifest: &str) -> Vec<(String, String)> {
     let mut section = false;
     let mut out = Vec::new();
     for line in manifest.lines().map(str::trim) {
         if line.starts_with('[') {
             section = line == "[patch.crates-io]";
+            let bare: String = line.chars().filter(|c| !c.is_whitespace() && *c != '"').collect();
+            assert!(section || !bare.starts_with("[patch.crates-io"), "a crates.io patch table this check can't read: {line}");
             continue;
         }
         if !section || line.is_empty() || line.starts_with('#') {
@@ -46,6 +49,15 @@ fn every_rune_patch_reaches_the_build() {
         !lock.contains("[[patch.unused]]"),
         "Cargo.lock has an unused [patch]: align that crate's family with Rune's Cargo.lock (cargo update -p <crate> --precise <Rune's version>)"
     );
+}
+
+#[test]
+fn another_spelling_of_the_patch_table_stops_the_check_instead_of_hiding_a_patch() {
+    for header in ["[patch.crates-io.naga]", "[patch.\"crates-io\"]", "[ patch.crates-io ]"] {
+        let manifest = format!("[patch.crates-io]\nwinit = {{ path = \"vendor/winit\" }}\n{header}\npath = \"vendor/naga\"\n");
+        let read = std::panic::catch_unwind(|| patches(&manifest));
+        assert!(read.is_err(), "{header} was skipped: its patch would drop out of the comparison");
+    }
 }
 
 #[test]
