@@ -227,6 +227,7 @@ fn claude_runs_lean_with_the_model_and_resumes_only_a_conversation_that_has_a_se
 #[test]
 fn claudes_prompt_carries_memory_md_when_there_is_one_and_nothing_extra_when_empty() {
     use ailfred_core::memory;
+    let _turn = crate::settings::MEMORY_TEST.lock().unwrap_or_else(|e| e.into_inner());
     let dir = scratch("memory").join("memory");
     assert_eq!(system_prompt(&dir), SYSTEM_PROMPT, "no memory folder");
     std::fs::create_dir_all(&dir).unwrap();
@@ -250,6 +251,25 @@ fn claudes_prompt_carries_memory_md_when_there_is_one_and_nothing_extra_when_emp
     let system = claude_code::write_system_prompt(&dir, &prompt).unwrap();
     assert_eq!(std::fs::read_to_string(&system).unwrap(), prompt);
     assert_eq!(after(&claude_code::args(DEFAULT_MODEL, Some("abc"), &system), "--system-prompt-file"), Some(system.display().to_string()), "a resumed session too");
+}
+
+#[test]
+fn with_the_memory_switched_off_neither_the_api_nor_claude_code_gets_any_of_it_and_the_files_stay() {
+    use ailfred_core::memory;
+    let _turn = crate::settings::MEMORY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = scratch("memory-off").join("memory");
+    memory::remember(&dir, "people", "Lina is in Year 3", None, "2026-11-01").unwrap();
+    let before = std::fs::read_to_string(dir.join(memory::SUMMARY)).unwrap();
+    let mut settings = crate::settings::Settings::with(rune::prefs::Prefs::memory());
+    settings.set_memory(false);
+    let prompt = system_prompt(&dir);
+    settings.set_memory(true);
+    assert_eq!(prompt, SYSTEM_PROMPT, "the prompt alone");
+    assert!(!api::body(&request("hi"), &prompt).to_string().contains("Lina"), "the API's body");
+    let file = claude_code::write_system_prompt(dir.parent().unwrap(), &prompt).unwrap();
+    assert!(!std::fs::read_to_string(&file).unwrap().contains("Lina"), "Claude Code's prompt file");
+    assert_eq!(std::fs::read_to_string(dir.join(memory::SUMMARY)).unwrap(), before, "left as it is");
+    assert!(system_prompt(&dir).contains("Lina"), "on again, it's there for the next message");
 }
 
 #[test]

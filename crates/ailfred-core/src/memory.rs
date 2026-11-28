@@ -7,7 +7,8 @@
 //! The folder is owner-only (0700), its files too (0600), each written to a temporary file of
 //! its own, synced, and renamed over it. A file that can't be read (as UTF-8 text) is never
 //! rewritten. pi's extension (`src/pi_setup/memory.js`) writes the same format; this side is for
-//! the Claude paths, the later memory pane, and the tests the two share.
+//! the Claude paths, Settings' memory pane (`overview`, `forget_line`, `forget_all`), and the
+//! tests the two share.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -155,14 +156,15 @@ fn bullet(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Where `text` ends in a source and date, `(<source>, <YYYY-MM-DD>)` (spaces around them
-/// allowed), with the source: the byte its `(` is at.
-fn suffix(text: &str) -> Option<(usize, &str)> {
+/// allowed), with the source and the date: the byte its `(` is at.
+fn suffix(text: &str) -> Option<(usize, &str, &str)> {
     let inner = text.strip_suffix(')')?;
     let open = inner.rfind('(')?;
     let (source, date) = inner[open + 1..].rsplit_once(',')?;
-    let date = trim(date).as_bytes();
-    let dated = date.len() == 10 && date.iter().enumerate().all(|(i, b)| if i == 4 || i == 7 { *b == b'-' } else { b.is_ascii_digit() });
-    (dated && !source.contains(')')).then(|| (open, trim(source)))
+    let date = trim(date);
+    let bytes = date.as_bytes();
+    let dated = bytes.len() == 10 && bytes.iter().enumerate().all(|(i, b)| if i == 4 || i == 7 { *b == b'-' } else { b.is_ascii_digit() });
+    (dated && !source.contains(')')).then(|| (open, trim(source), date))
 }
 
 /// A fact line's own words (without its bullet, source and date) and its source, if it has one.
@@ -170,9 +172,20 @@ fn fact_of(line: &str) -> Option<(&str, Option<&str>)> {
     let (_, after) = bullet(line)?;
     let after = trim(after);
     Some(match suffix(after) {
-        Some((open, source)) => (trim(&after[..open]), Some(source)),
+        Some((open, source, _)) => (trim(&after[..open]), Some(source)),
         None => (after, None),
     })
+}
+
+/// A fact line as the pane shows it ([`Fact`]).
+fn shown_fact(line: &str) -> Option<Fact> {
+    let (_, after) = bullet(line)?;
+    let after = trim(after);
+    let (words, source, date) = match suffix(after) {
+        Some((open, source, date)) => (trim(&after[..open]), Some(clean(source)), Some(date.to_owned())),
+        None => (after, None, None),
+    };
+    Some(Fact { line: line.to_owned(), words: clean(words), source, date })
 }
 
 /// A file's text; None when it isn't there. One that can't be read as UTF-8 text is an error.
@@ -192,6 +205,12 @@ fn lines(text: &str) -> Vec<&str> {
 /// `lines` as a file's text: each ended by a line break; none, empty.
 fn joined(lines: &[impl AsRef<str>]) -> String {
     lines.iter().map(|l| format!("{}\n", l.as_ref())).collect()
+}
+
+/// Makes the memory folder `dir` when it isn't there, owner-only (0700), closing up one that's
+/// open: for the user to open in Finder before anything was remembered.
+pub fn ensure_dir(dir: &Path) -> io::Result<()> {
+    ensure_private_dir(dir)
 }
 
 /// Makes `dir` owner-only (and its parents), closing up one that's open.
@@ -398,7 +417,7 @@ fn card_number(text: &str) -> bool {
 pub fn line(fact: &str, source: Option<&str>, date: &str) -> Option<String> {
     let fact = clean(fact);
     let mut fact = trim(fact.strip_prefix("- ").or_else(|| fact.strip_prefix("* ")).unwrap_or(&fact));
-    while let Some((open, _)) = suffix(fact) {
+    while let Some((open, ..)) = suffix(fact) {
         fact = trim(&fact[..open]);
     }
     if fact.is_empty() {
@@ -477,6 +496,31 @@ fn matches(line: &str, query: &str) -> bool {
 /// can't be read. A query shorter than 3 characters, or without a letter, is refused.
 pub fn forget(dir: &Path, query: &str) -> io::Result<Vec<String>> {
     let query = query_of(query)?;
+    let texts = read_all(dir)?;
+    let mut removed = Vec::new();
+    for (path, text) in &texts {
+        let (gone, kept): (Vec<&str>, Vec<&str>) = lines(text).into_iter().partition(|l| matches(l, &query));
+        if gone.is_empty() {
+            continue;
+        }
+        rewrite(dir, path, text, &joined(&kept))?;
+        removed.extend(gone.iter().map(|l| l.trim_end_matches(is_whitespace).to_owned()));
+    }
+    Ok(removed)
+}
+
+/// `path` (in `dir`), which held `was`, now holds `text`: `was` kept in `<path>.bak` first.
+fn rewrite(dir: &Path, path: &Path, was: &str, text: &str) -> io::Result<()> {
+    ensure_private_dir(dir)?;
+    let mut backup = path.as_os_str().to_owned();
+    backup.push(".bak");
+    write_owner_only(Path::new(&backup), was)?;
+    write_owner_only(path, text)
+}
+
+/// `MEMORY.md` and the topic files that are there, with their text; an error when any can't be
+/// read.
+fn read_all(dir: &Path) -> io::Result<Vec<(PathBuf, String)>> {
     let mut files = vec![dir.join(SUMMARY)];
     files.extend(topic_files(dir));
     let mut texts = Vec::new();
@@ -485,20 +529,105 @@ pub fn forget(dir: &Path, query: &str) -> io::Result<Vec<String>> {
             texts.push((path, text));
         }
     }
-    let mut removed = Vec::new();
-    for (path, text) in &texts {
-        let (gone, kept): (Vec<&str>, Vec<&str>) = lines(text).into_iter().partition(|l| matches(l, &query));
-        if gone.is_empty() {
-            continue;
-        }
-        ensure_private_dir(dir)?;
-        let mut backup = path.as_os_str().to_owned();
-        backup.push(".bak");
-        write_owner_only(Path::new(&backup), text)?;
-        write_owner_only(path, &joined(&kept))?;
-        removed.extend(gone.iter().map(|l| l.trim_end_matches(is_whitespace).to_owned()));
+    Ok(texts)
+}
+
+/// Takes the first line of `file` (in `dir`: [`SUMMARY`] or `topics/<topic>.md`) equal to
+/// `line` out, nothing else; whether it did. The file is kept as it was in `<file>.bak` first. A
+/// line not there (it changed since it was read, say) or a file not there takes nothing out; a
+/// file that can't be read is an error and stays as it is.
+pub fn forget_line(dir: &Path, file: &Path, line: &str) -> io::Result<bool> {
+    let path = dir.join(file);
+    let Some(text) = read(&path)? else { return Ok(false) };
+    let mut all = lines(&text);
+    let Some(at) = all.iter().position(|l| *l == line) else { return Ok(false) };
+    all.remove(at);
+    rewrite(dir, &path, &text, &joined(&all))?;
+    Ok(true)
+}
+
+/// Empties `MEMORY.md` and every topic file, each kept as it was in `<file>.bak` first (an empty
+/// one is left as it is); how many it emptied. Nothing is written when any of them can't be read.
+pub fn forget_all(dir: &Path) -> io::Result<usize> {
+    let texts = read_all(dir)?;
+    let mut emptied = 0;
+    for (path, text) in texts.iter().filter(|(_, text)| !text.is_empty()) {
+        rewrite(dir, path, text, "")?;
+        emptied += 1;
     }
-    Ok(removed)
+    Ok(emptied)
+}
+
+/// One fact as the memory pane shows it: its line as it is in the file (to forget it by), its own
+/// words (invisible characters out, on one line), its source and its date, when it has them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Fact {
+    pub line: String,
+    pub words: String,
+    pub source: Option<String>,
+    pub date: Option<String>,
+}
+
+/// A `## <Topic>` heading of `MEMORY.md` and its facts; the facts before any heading have an empty
+/// one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Topic {
+    pub heading: String,
+    pub facts: Vec<Fact>,
+}
+
+/// A topic file: its name (without `.md`) and how many facts it has (None: it can't be read).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopicFile {
+    pub name: String,
+    pub facts: Option<usize>,
+}
+
+/// What the memory holds, for the pane: `MEMORY.md`'s facts by topic (topics without facts left
+/// out), its size in bytes, and the topic files.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Overview {
+    pub topics: Vec<Topic>,
+    pub bytes: usize,
+    pub files: Vec<TopicFile>,
+}
+
+impl Overview {
+    /// Nothing remembered: no fact in `MEMORY.md` and no topic file.
+    pub fn is_empty(&self) -> bool {
+        self.topics.is_empty() && self.files.is_empty()
+    }
+
+    /// How many facts `MEMORY.md` has.
+    pub fn facts(&self) -> usize {
+        self.topics.iter().map(|t| t.facts.len()).sum()
+    }
+}
+
+/// The memory in `dir` as the pane shows it. `MEMORY.md` that can't be read is an error.
+pub fn overview(dir: &Path) -> io::Result<Overview> {
+    let text = read(&dir.join(SUMMARY))?.unwrap_or_default();
+    let mut topics: Vec<Topic> = Vec::new();
+    let mut heading = String::new();
+    for line in lines(&text) {
+        if let Some(h) = heading_of(line) {
+            heading = clean(h);
+        } else if let Some(fact) = shown_fact(line) {
+            match topics.last_mut() {
+                Some(topic) if topic.heading == heading => topic.facts.push(fact),
+                _ => topics.push(Topic { heading: heading.clone(), facts: vec![fact] }),
+            }
+        }
+    }
+    let files = topic_files(dir)
+        .into_iter()
+        .map(|path| {
+            let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let facts = read(&path).ok().map(|text| text.unwrap_or_default().lines().filter(|l| bullet(l).is_some()).count());
+            TopicFile { name, facts }
+        })
+        .collect();
+    Ok(Overview { topics, bytes: text.len(), files })
 }
 
 /// The topic files (`topics/*.md`), by name, with absolute paths: regular files only (a link or

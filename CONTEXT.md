@@ -93,7 +93,9 @@ What Ailfred remembers about the user's life, as plain Markdown in `memory/` und
 settings folder: `MEMORY.md` (short facts under `## <Topic>` headings, each
 `- <fact> (<source>, <YYYY-MM-DD>)`), given to every model as it answers, and longer notes in
 `topics/<topic>.md`, read when needed. pi saves and forgets facts with its tools (asking first
-once the conversation read a connected app or the screen); Claude only reads it
+once the conversation read a connected app or the screen); Claude only reads it. Settings'
+**Remember what I tell you** switch turns it off for every model (the files stay), and its
+**memory page** lists the facts, forgets one or everything, and opens the folder
 (`docs/memory.md`).
 _Avoid_: profile, knowledge base, notes (for the whole)
 

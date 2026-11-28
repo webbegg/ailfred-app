@@ -313,6 +313,102 @@ fn a_memory_file_that_cant_be_read_is_left_untouched() {
 }
 
 #[test]
+fn forgetting_one_line_removes_only_the_first_line_equal_to_it_and_keeps_the_file_as_it_was_in_a_bak() {
+    let dir = scratch("forget-line");
+    std::fs::create_dir_all(&dir).unwrap();
+    let was = "## People\n- Lina is in Year 3 (you said, 2026-11-01)\n- Lina is in Year 3 at Riverside (you said, 2026-11-01)\n- Lina is in Year 3 (you said, 2026-11-01)\n";
+    std::fs::write(dir.join(SUMMARY), was).unwrap();
+    assert!(forget_line(&dir, Path::new(SUMMARY), "- Lina is in Year 3 (you said, 2026-11-01)").unwrap());
+    assert_eq!(summary(&dir), "## People\n- Lina is in Year 3 at Riverside (you said, 2026-11-01)\n- Lina is in Year 3 (you said, 2026-11-01)\n", "that line, once: not a match");
+    assert_eq!(std::fs::read_to_string(dir.join("MEMORY.md.bak")).unwrap(), was);
+    assert_eq!((mode(&dir.join(SUMMARY)), mode(&dir.join("MEMORY.md.bak"))), (0o600, 0o600));
+    assert_eq!(names(&dir), ["MEMORY.md", "MEMORY.md.bak"], "no temporary file left");
+
+    std::fs::create_dir_all(dir.join(TOPICS)).unwrap();
+    std::fs::write(dir.join("topics/work.md"), "- Retro on Fridays (you said, 2026-11-01)\n- Demo on Mondays (you said, 2026-11-01)\n").unwrap();
+    assert!(forget_line(&dir, Path::new("topics/work.md"), "- Demo on Mondays (you said, 2026-11-01)").unwrap());
+    assert_eq!(std::fs::read_to_string(dir.join("topics/work.md")).unwrap(), "- Retro on Fridays (you said, 2026-11-01)\n", "a topic file's line too");
+}
+
+#[test]
+fn forgetting_a_line_that_changed_on_disk_removes_nothing() {
+    let dir = scratch("forget-line-changed");
+    remember(&dir, "people", "Lina is in Year 4", None, "2026-11-01").unwrap();
+    let before = summary(&dir);
+    assert!(!forget_line(&dir, Path::new(SUMMARY), "- Lina is in Year 3 (you said, 2026-11-01)").unwrap());
+    assert!(!forget_line(&dir, Path::new(SUMMARY), "- Lina is in Year 4").unwrap(), "part of a line isn't the line");
+    assert_eq!(summary(&dir), before);
+    assert_eq!(names(&dir), ["MEMORY.md"], "no copy for a file left as it was");
+    assert!(!forget_line(&scratch("forget-line-none"), Path::new(SUMMARY), "- x (you said, 2026-11-01)").unwrap(), "no file: nothing to remove");
+
+    let broken = b"## People\n- caf\xe9 (you said, 2026-11-01)\n".to_vec();
+    std::fs::write(dir.join(SUMMARY), &broken).unwrap();
+    assert!(forget_line(&dir, Path::new(SUMMARY), "- caf").is_err(), "a file it can't read is refused");
+    assert_eq!(std::fs::read(dir.join(SUMMARY)).unwrap(), broken);
+}
+
+#[test]
+fn forgetting_everything_empties_memory_md_and_the_topic_files_keeping_each_as_it_was_in_a_bak() {
+    let dir = scratch("forget-all");
+    remember(&dir, "people", "Lina is in Year 3", None, "2026-11-01").unwrap();
+    std::fs::create_dir_all(dir.join(TOPICS)).unwrap();
+    std::fs::write(dir.join("topics/work.md"), "# Work\n- Retro on Fridays (you said, 2026-11-01)\n").unwrap();
+    std::fs::write(dir.join("topics/empty.md"), "").unwrap();
+    let was = summary(&dir);
+    assert_eq!(forget_all(&dir).unwrap(), 2, "the files it emptied");
+    assert_eq!(summary(&dir), "");
+    assert_eq!(std::fs::read_to_string(dir.join("topics/work.md")).unwrap(), "");
+    assert_eq!(std::fs::read_to_string(dir.join("MEMORY.md.bak")).unwrap(), was);
+    assert_eq!(std::fs::read_to_string(dir.join("topics/work.md.bak")).unwrap(), "# Work\n- Retro on Fridays (you said, 2026-11-01)\n");
+    assert!(!dir.join("topics/empty.md.bak").exists(), "nothing to keep of an empty one");
+    assert!(!contents(&dir, Reader::Tools).contains("Retro"), "no model gets it any more");
+    assert_eq!(forget_all(&dir).unwrap(), 0, "again: nothing to empty, the copies kept");
+    assert_eq!(std::fs::read_to_string(dir.join("MEMORY.md.bak")).unwrap(), was);
+
+    remember(&dir, "people", "Sam is Lina's teacher", None, "2026-11-01").unwrap();
+    let broken = b"- caf\xe9\n".to_vec();
+    std::fs::write(dir.join("topics/work.md"), &broken).unwrap();
+    assert!(forget_all(&dir).is_err(), "a file it can't read stops it before anything is written");
+    assert!(summary(&dir).contains("Sam"));
+}
+
+#[test]
+fn the_overview_lists_each_fact_under_its_topic_with_its_source_and_date_and_the_topic_files_with_their_facts() {
+    let dir = scratch("overview");
+    assert_eq!(overview(&dir).unwrap(), Overview::default(), "nothing yet");
+    assert!(overview(&dir).unwrap().is_empty());
+    std::fs::create_dir_all(dir.join(TOPICS)).unwrap();
+    let text = "# My notes\n- Loose one\n\n## People\n- Lina is in Year 3 (you said, 2026-11-28)\n  * Sam\u{202e} is her teacher (from Gmail, 2026-11-27)\nSome prose\n\n## Empty\n\n## Dates\n- Parents' evening is on 4 December (from Gmail, 2026-11-28)\n";
+    std::fs::write(dir.join(SUMMARY), text).unwrap();
+    std::fs::write(dir.join("topics/work.md"), "# Work\n- Retro on Fridays (you said, 2026-11-01)\n- Demo on Mondays\n").unwrap();
+    std::fs::write(dir.join("topics/kids.md"), "notes\n").unwrap();
+    let got = overview(&dir).unwrap();
+    let fact = |line: &str, words: &str, source: Option<&str>, date: Option<&str>| Fact { line: line.into(), words: words.into(), source: source.map(Into::into), date: date.map(Into::into) };
+    assert_eq!(
+        got.topics,
+        [
+            Topic { heading: String::new(), facts: vec![fact("- Loose one", "Loose one", None, None)] },
+            Topic {
+                heading: "People".into(),
+                facts: vec![
+                    fact("- Lina is in Year 3 (you said, 2026-11-28)", "Lina is in Year 3", Some("you said"), Some("2026-11-28")),
+                    fact("  * Sam\u{202e} is her teacher (from Gmail, 2026-11-27)", "Sam is her teacher", Some("from Gmail"), Some("2026-11-27")),
+                ],
+            },
+            Topic { heading: "Dates".into(), facts: vec![fact("- Parents' evening is on 4 December (from Gmail, 2026-11-28)", "Parents' evening is on 4 December", Some("from Gmail"), Some("2026-11-28"))] },
+        ],
+        "headings without facts left out, the line kept as it is to forget it, its words as shown"
+    );
+    assert_eq!(got.bytes, text.len());
+    assert_eq!(got.files, [TopicFile { name: "kids".into(), facts: Some(0) }, TopicFile { name: "work".into(), facts: Some(2) }]);
+    assert!(!got.is_empty());
+    std::fs::write(dir.join("topics/kids.md"), b"- caf\xe9\n").unwrap();
+    assert_eq!(overview(&dir).unwrap().files[0], TopicFile { name: "kids".into(), facts: None }, "one it can't read");
+    std::fs::write(dir.join(SUMMARY), b"- caf\xe9\n").unwrap();
+    assert!(overview(&dir).is_err(), "MEMORY.md it can't read");
+}
+
+#[test]
 fn whitespace_is_unicodes_white_space_and_invisible_is_the_guards_set() {
     for c in ['\t', '\n', '\r', '\u{b}', '\u{c}', ' ', '\u{85}', '\u{a0}', '\u{2028}', '\u{3000}'] {
         assert!(is_whitespace(c), "{:x}", c as u32);

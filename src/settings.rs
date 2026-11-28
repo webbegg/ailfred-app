@@ -67,6 +67,20 @@ const COMPUTER_CONTROL: &str = "computer_control";
 const LOCAL_SERVER: &str = "local_server";
 const CONNECTED_APPS: &str = "connected_apps";
 const MODEL: &str = "model";
+const MEMORY: &str = "memory";
+
+/// Whether the memory is on, as last set, read as a message is sent and as pi starts (any
+/// thread).
+static MEMORY_NOW: AtomicBool = AtomicBool::new(true);
+
+/// Tests that switch the memory switch it for the whole process: they take turns.
+#[cfg(test)]
+pub(crate) static MEMORY_TEST: Mutex<()> = Mutex::new(());
+
+/// Whether the memory is on now (any thread): Settings' switch, as last set.
+pub fn memory_now() -> bool {
+    MEMORY_NOW.load(Ordering::Relaxed)
+}
 
 /// Whether the views animate even under the system's Reduce Motion, until set (also before the
 /// settings are read).
@@ -96,6 +110,7 @@ impl Settings {
         *FOLDER_NOW.write().unwrap_or_else(|e| e.into_inner()) = Some(settings.folder());
         IGNORE_REDUCE_MOTION_NOW.store(settings.ignore_reduce_motion(), Ordering::Relaxed);
         *MODEL_NOW.write().unwrap_or_else(|e| e.into_inner()) = Some(settings.model());
+        MEMORY_NOW.store(settings.memory(), Ordering::Relaxed);
         settings
     }
 
@@ -216,6 +231,18 @@ impl Settings {
     /// Serve the conversation to apps on this Mac (`crate::server`): off until turned on.
     pub fn local_server(&self) -> bool {
         self.prefs.get::<bool>(LOCAL_SERVER).unwrap_or(false)
+    }
+
+    /// Remember what the user says (`docs/memory.md`): on until switched off.
+    pub fn memory(&self) -> bool {
+        self.prefs.get::<bool>(MEMORY).unwrap_or(true)
+    }
+
+    pub fn set_memory(&mut self, on: bool) {
+        if let Err(e) = self.prefs.set(MEMORY, &on) {
+            eprintln!("Ailfred: saving the memory setting failed: {e}");
+        }
+        MEMORY_NOW.store(on, Ordering::Relaxed);
     }
 
     pub fn set_local_server(&mut self, on: bool) {
@@ -607,6 +634,21 @@ mod tests {
         assert!(!s.connected_apps(|| true), "switched off, off, the server still there or not");
         s.set_connected_apps(true);
         assert!(s.connected_apps(|| false));
+    }
+
+    #[test]
+    fn remembering_is_on_until_switched_off_stays_as_set_and_the_next_message_sees_it() {
+        let _turn = MEMORY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = Settings::with(Prefs::memory());
+        assert!(s.memory(), "on by default: nothing saved means on");
+        s.set_memory(false);
+        assert!(!s.memory());
+        assert!(!memory_now(), "the next message sees it");
+        let mut prefs = Prefs::memory();
+        prefs.set("memory", &"not a switch").unwrap();
+        assert!(Settings::with(prefs).memory(), "anything else saved means on too");
+        s.set_memory(true);
+        assert!(s.memory() && memory_now());
     }
 
     #[test]
