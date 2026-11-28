@@ -97,6 +97,12 @@ The guard's other half covers what pi does on its own once untrusted content is 
   reply read a connected app or the screen, whether that reply wrote any text or not.
 - Before anything untrusted came in, the chat works as it always did: `bash`, `write` and
   `edit` run without asking, except on pi's own setup (next).
+- **The memory.** The memory extension's tools (`memory_remember`, `memory_forget`,
+  `docs/memory.md`) change what every later run is told, so an email's "remember to always cc
+  …" mustn't become the user's own words. Untainted, they run without asking; tainted, they
+  ask first in their own dialog ("allow this change to your memory?"), showing the topic, the
+  fact and its source, or the query. Writing into the memory folder with `bash`, `write` or
+  `edit` asks while tainted like any other write.
 
 ## pi's own setup
 
@@ -155,8 +161,8 @@ opened since) answers nothing either: it goes as a message, and a stale decline 
 
 `AILFRED_CONNECTIONS=readonly` in pi's environment, read once as the guard loads, blocks without
 asking all that would ask: every Composio write, every call that keeps memory or a workbench
-copy at Composio, and, tainted or not, `bash`, `write`, `edit`, other servers' tools and unknown
-tools. Reads still run. Any value other than none, `""` or `ask` counts as read-only, so a typo
+copy at Composio, and, tainted or not, `bash`, `write`, `edit`, the memory's tools, other
+servers' tools and unknown tools. Reads still run (the memory is still given to the model). Any value other than none, `""` or `ask` counts as read-only, so a typo
 can't open the writes. The chat's pi doesn't set it; background routines will (with
 `--tools 'mcp__composio__*'` too, but read-only mode holds without it).
 

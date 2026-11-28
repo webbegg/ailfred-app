@@ -88,6 +88,15 @@ Each is a `model::Model`. The mock model (`mock_model.rs`) in tests and with
 `AILFRED_MOCK_MODEL=1`.
 _Avoid_: agent, backend
 
+**Memory**:
+What Ailfred remembers about the user's life, as plain Markdown in `memory/` under the app's
+settings folder: `MEMORY.md` (short facts under `## <Topic>` headings, each
+`- <fact> (<source>, <YYYY-MM-DD>)`), given to every model as it answers, and longer notes in
+`topics/<topic>.md`, read when needed. pi saves and forgets facts with its tools (asking first
+once the conversation read a connected app or the screen); Claude only reads it
+(`docs/memory.md`).
+_Avoid_: profile, knowledge base, notes (for the whole)
+
 **Status**:
 What Ailfred is doing, app-wide (`status.rs`): idle, starting, thinking, working (on a tool),
 needs you (a question), an error, or replied (while the chat was hidden). The menu-bar icon

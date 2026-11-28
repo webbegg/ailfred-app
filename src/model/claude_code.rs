@@ -11,7 +11,7 @@ use std::process::Command;
 use serde_json::json;
 
 use super::stream::Kind;
-use super::{Item, Request, Run, SYSTEM_PROMPT, errors, pump, title, user_content};
+use super::{Item, Request, Run, errors, pump, title, user_content};
 use crate::reply::Event;
 
 /// The folders Claude Code lands in, then `PATH`'s (an app launched from Finder has a short
@@ -33,9 +33,11 @@ pub fn find() -> Option<PathBuf> {
     find_in(&candidate_dirs(&home, std::env::var_os("PATH").as_deref()))
 }
 
-/// `claude`'s arguments: lean, streaming, the model, and the session to continue.
-pub fn args(model: &str, session: Option<&str>) -> Vec<String> {
-    let mut args = lean(SYSTEM_PROMPT, model);
+/// `claude`'s arguments: lean, streaming, `system` as its system prompt (given again with each
+/// run, so a resumed session gets the memory as it is now), the model, and the session to
+/// continue.
+pub fn args(model: &str, session: Option<&str>, system: &str) -> Vec<String> {
+    let mut args = lean(system, model);
     if let Some(session) = session {
         args.extend(["--resume".into(), session.into()]);
     }
@@ -157,9 +159,10 @@ pub fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
 }
 
-/// Answers `request` with Claude Code at `claude`, run from `dir`, streaming into `sink`.
-pub fn run(run: &Run, claude: &Path, dir: &Path, request: &Request, sink: &mut dyn FnMut(Item)) {
-    let mut args = args(&request.model, request.session.as_deref());
+/// Answers `request` with Claude Code at `claude`, run from `dir` with `system` as its system
+/// prompt, streaming into `sink`.
+pub fn run(run: &Run, claude: &Path, dir: &Path, request: &Request, system: &str, sink: &mut dyn FnMut(Item)) {
+    let mut args = args(&request.model, request.session.as_deref(), system);
     if ensure_private_dir(dir).is_ok() {
         match write_computer_config(dir, crate::computer::endpoint_now().as_ref()) {
             Ok(config) => args = with_computer(args, config.as_deref()),

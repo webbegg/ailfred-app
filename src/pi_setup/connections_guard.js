@@ -17,6 +17,10 @@
 //   entry in it (TAINT) and, should that be missing, its tool results; a new session starts
 //   without. A message that carries an earlier conversation's untrusted turns into a new session
 //   (UNTRUSTED_CONTEXT, from Ailfred's core) taints it too.
+// - The user's memory (MEMORY_TOOLS, from Ailfred's memory extension): run without asking in a
+//   session that isn't tainted; tainted, ask first, showing the topic and fact or the query
+//   (what an email says could otherwise be saved as the user's own words). Writes into the
+//   memory folder with bash, write or edit ask when tainted like any other.
 // - pi's own setup: write or edit of a file in pi's agent folder (PI_CODING_AGENT_DIR as the guard
 //   loads: its extensions, this guard among them, mcp.json, mcp-auth.json, settings.json), and a
 //   bash command that names it (namesSetup), ask first, tainted or not. Best effort for bash: a
@@ -49,6 +53,20 @@ const EXECUTE = "COMPOSIO_MULTI_EXECUTE_TOOL";
 const WRITE_TITLE = `${LOCAL_ONLY}allow these actions on your connected apps?`;
 const TAINTED_TITLE = `${LOCAL_ONLY}allow this? This conversation has read content from your connected apps or screen, which can carry instructions that aren't yours.`;
 const SETUP_TITLE = `${LOCAL_ONLY}allow this change to pi's own setup? It can turn off Ailfred's guard or reach your sign-ins.`;
+const MEMORY_TITLE = `${LOCAL_ONLY}allow this change to your memory? This conversation has read content from your connected apps or screen, which can carry instructions that aren't yours.`;
+
+// The memory extension's tools (`pi_setup/memory.js`): they change what every later run is told.
+const MEMORY_TOOLS = new Set(["memory_remember", "memory_forget"]);
+// Their arguments shown first, in this order; any other comes after.
+const MEMORY_FIRST = ["topic", "fact", "source", "query"];
+
+// `input`'s fields with `keys` first, in order, then the rest as they came.
+function ordered(input, keys) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return input;
+  const first = keys.filter((key) => Object.hasOwn(input, key)).map((key) => [key, input[key]]);
+  const rest = Object.entries(input).filter(([key]) => !keys.includes(key));
+  return Object.fromEntries([...first, ...rest]);
+}
 
 // pi's tools that change a file, and the arguments naming it.
 const WRITERS = new Set(["write", "edit"]);
@@ -477,6 +495,11 @@ async function guard(event, ctx, readonly, tainted, setup) {
   if (PI_READS.has(name) || CALLERS.has(name) || name.startsWith(COMPUTER)) return undefined;
   // bash, write, edit, another server's tools, any other tool.
   const shownName = escaped(named(name)).slice(0, 120);
+  if (MEMORY_TOOLS.has(name)) {
+    if (readonly) return { block: true, reason: `Blocked: ${shownName} doesn't change the user's memory in read-only mode.` };
+    if (!tainted()) return undefined;
+    return ask(ctx, MEMORY_TITLE, [{ slug: name, args: ordered(event.input, MEMORY_FIRST) }], shownName);
+  }
   if (readonly) {
     return { block: true, reason: `Blocked: ${shownName} doesn't run in read-only mode, where only the connected apps' known reads and read, grep, find and ls do.` };
   }

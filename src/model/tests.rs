@@ -126,7 +126,7 @@ fn conversation() -> Request {
 
 #[test]
 fn the_api_body_has_the_model_the_system_prompt_the_earlier_turns_in_order_and_the_capture() {
-    let body = api::body(&conversation());
+    let body = api::body(&conversation(), SYSTEM_PROMPT);
     assert_eq!(body["model"], DEFAULT_MODEL);
     assert_eq!(body["stream"], true);
     assert_eq!(body["max_tokens"], MAX_TOKENS);
@@ -205,7 +205,7 @@ fn claude_is_found_on_the_path_when_the_usual_folders_lack_it() {
 
 #[test]
 fn claude_runs_lean_with_the_model_and_resumes_only_a_conversation_that_has_a_session() {
-    let fresh = claude_code::args("claude-opus-5-5", None);
+    let fresh = claude_code::args("claude-opus-5-5", None, SYSTEM_PROMPT);
     let has = |args: &[String], flag: &str| args.iter().any(|a| a == flag);
     let after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
     for flag in ["-p", "--verbose", "--include-partial-messages", "--strict-mcp-config"] {
@@ -218,8 +218,29 @@ fn claude_runs_lean_with_the_model_and_resumes_only_a_conversation_that_has_a_se
     assert_eq!(after(&fresh, "--system-prompt"), some(SYSTEM_PROMPT));
     assert_eq!(after(&fresh, "--model"), some("claude-opus-5-5"));
     assert!(!has(&fresh, "--resume"));
-    let resumed = claude_code::args(DEFAULT_MODEL, Some("abc-123"));
+    let resumed = claude_code::args(DEFAULT_MODEL, Some("abc-123"), SYSTEM_PROMPT);
     assert_eq!(after(&resumed, "--resume"), some("abc-123"));
+}
+
+#[test]
+fn claudes_prompt_carries_memory_md_when_there_is_one_and_nothing_extra_when_empty() {
+    use ailfred_core::memory;
+    let dir = scratch("memory").join("memory");
+    assert_eq!(system_prompt(&dir), SYSTEM_PROMPT, "no memory folder");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(memory::SUMMARY), "\n").unwrap();
+    assert_eq!(system_prompt(&dir), SYSTEM_PROMPT, "an empty MEMORY.md");
+
+    memory::remember(&dir, "people", "Lina is in Year 3", None, "2026-11-01").unwrap();
+    let prompt = system_prompt(&dir);
+    assert!(prompt.starts_with(SYSTEM_PROMPT), "{prompt}");
+    assert!(prompt.ends_with(&memory::contents(&dir)), "MEMORY.md as the core reads it: {prompt}");
+    assert!(prompt.contains("- Lina is in Year 3 (you said, 2026-11-01)"), "{prompt}");
+    assert!(prompt.contains("can't save") && prompt.contains("pi"), "read-only here, and where it can be saved: {prompt}");
+    // Both paths send it as their system prompt.
+    let after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned();
+    assert_eq!(api::body(&request("hi"), &prompt)["system"], prompt.as_str());
+    assert_eq!(after(&claude_code::args(DEFAULT_MODEL, Some("abc"), &prompt), "--system-prompt"), Some(prompt.clone()), "a resumed session too");
 }
 
 #[test]
@@ -232,14 +253,14 @@ fn claude_gets_the_computer_tools_only_while_computer_control_is_on() {
     let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
     assert_eq!(written, json!({"mcpServers": {"computer": {"type": "http", "url": "http://127.0.0.1:4321/mcp", "headers": {"Authorization": "Bearer tok"}}}}));
     assert_eq!(std::fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600, "the token is the user's alone");
-    let args = claude_code::with_computer(claude_code::args(DEFAULT_MODEL, None), Some(&config));
+    let args = claude_code::with_computer(claude_code::args(DEFAULT_MODEL, None, SYSTEM_PROMPT), Some(&config));
     assert_eq!(after(&args, "--mcp-config"), Some(config.display().to_string()));
     assert_eq!(after(&args, "--allowedTools"), some("mcp__computer"), "its tools run without a prompt Ailfred can't show; Ailfred asks itself");
     assert!(args.iter().any(|a| a == "--strict-mcp-config"), "no other server");
     // Off: no config left behind, and no tools.
     assert_eq!(claude_code::write_computer_config(&dir, None).unwrap(), None);
     assert!(!config.exists());
-    assert_eq!(claude_code::with_computer(claude_code::args(DEFAULT_MODEL, None), None), claude_code::args(DEFAULT_MODEL, None));
+    assert_eq!(claude_code::with_computer(claude_code::args(DEFAULT_MODEL, None, SYSTEM_PROMPT), None), claude_code::args(DEFAULT_MODEL, None, SYSTEM_PROMPT));
 }
 
 #[test]
@@ -539,7 +560,7 @@ fn a_run_cancelled_before_its_process_starts_never_starts_it() {
 
 fn collect(backend: Backend, request: Request) -> Vec<Item> {
     let mut out = Vec::new();
-    drive(&Run::new(), backend, &request, &mut |item| out.push(item));
+    drive(&Run::new(), backend, &request, SYSTEM_PROMPT, &mut |item| out.push(item));
     out
 }
 

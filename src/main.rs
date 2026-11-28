@@ -37,7 +37,7 @@ mod web_view;
 
 // The engine and the conversation model, shared with other clients: `crate::reply` and the
 // rest read as before.
-use ailfred_core::{mock_model, pi, reply};
+use ailfred_core::{memory, mock_model, pi, reply};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -704,7 +704,7 @@ impl Host {
         }
         self.pi.get_or_insert_with(|| {
             let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-            pi_setup::Pi::start(pi_setup::pi_binary(&home), pi_data(&home), home)
+            pi_setup::Pi::start(pi_setup::pi_binary(&home), pi_data(&home), memory::dir(&history::app_dir_now()), home)
         })
     }
 
