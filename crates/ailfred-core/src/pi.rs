@@ -187,6 +187,8 @@ struct Required {
     /// The `get_commands` command's id: pi's response names it.
     id: String,
     requirement: Requirement,
+    /// Asked as Cmd+N's new session came: messages wait for pi's answer.
+    renewed: bool,
 }
 
 /// A message steered into pi's run.
@@ -254,6 +256,17 @@ impl Core {
             }
             return Vec::new();
         }
+        if self.starting_session() {
+            // pi reads its input without waiting for the command before: a prompt now would run
+            // on the old session, which pi tears down, its reply lost. It waits for the new one.
+            if prompt.steer && self.queued.is_some() {
+                self.later.push((prompt, sink));
+                return Vec::new();
+            }
+            let out = self.stop();
+            self.queued = Some((Prompt { steer: false, ..prompt }, sink));
+            return out;
+        }
         let mut out = self.stop();
         if self.busy {
             self.queued = Some((prompt, sink));
@@ -261,6 +274,40 @@ impl Core {
             out.push(self.prompt(prompt, sink));
         }
         out
+    }
+
+    /// Cmd+N's new session isn't there yet: pi hasn't answered `new_session`, or the command it
+    /// must have in it.
+    fn starting_session(&self) -> bool {
+        self.renewing.is_some() || self.required.as_ref().is_some_and(|r| r.renewed)
+    }
+
+    /// The message waiting (and the steers behind it) goes now; refused ([`Core::refused`]), they
+    /// fail with the refusal and nothing goes to pi.
+    fn release(&mut self) -> Vec<Value> {
+        if let Some(refusal) = self.refused.clone() {
+            self.refuse_waiting(&refusal);
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some((prompt, sink)) = self.queued.take() {
+            out.push(self.prompt(prompt, sink));
+            for (prompt, sink) in std::mem::take(&mut self.later) {
+                out.push(self.steer(prompt, sink));
+            }
+        }
+        out
+    }
+
+    /// The message waiting and the steers behind it fail with `refusal`: never sent to pi, they
+    /// would be refused again.
+    fn refuse_waiting(&mut self, refusal: &str) {
+        if let Some((_, sink)) = self.queued.take() {
+            sink(Event::Fail(refusal.to_owned()));
+        }
+        for (_, sink) in self.later.drain(..) {
+            sink(Event::Fail(refusal.to_owned()));
+        }
     }
 
     /// Stop: pi aborts, and what it still sends goes nowhere.
@@ -363,7 +410,14 @@ impl Core {
             "response" if self.renewing.as_ref().is_some_and(|id| record["id"] == id.as_str()) => {
                 self.renewing = None;
                 if let Some(requirement) = self.renewal.take() {
-                    return self.require(requirement);
+                    let asked = self.require(requirement);
+                    if let Some(required) = &mut self.required {
+                        required.renewed = true;
+                    }
+                    return asked;
+                }
+                if !self.busy {
+                    return self.release();
                 }
             }
             "response" if record["command"] == "prompt" && self.steers.iter().any(|s| record["id"] == s.id.as_str()) => {
@@ -494,18 +548,20 @@ impl Core {
     pub fn require(&mut self, requirement: Requirement) -> Vec<Value> {
         let asked = self.command(json!({"type": "get_commands"}));
         let id = asked["id"].as_str().unwrap_or_default().to_owned();
-        self.required = Some(Required { id, requirement });
+        self.required = Some(Required { id, requirement, renewed: false });
         vec![asked]
     }
 
     /// pi's answer to [`Core::require`]'s question.
     fn commands_listed(&mut self, record: &Value) -> Vec<Value> {
-        let Some(Required { requirement, .. }) = self.required.take() else { return Vec::new() };
+        let Some(Required { requirement, renewed, .. }) = self.required.take() else { return Vec::new() };
         if requirement.listed_in(record) {
-            return Vec::new();
+            return if renewed && !self.busy { self.release() } else { Vec::new() };
         }
         eprintln!("Ailfred: pi has no /{} command from {:?}: it takes no message", requirement.command, requirement.paths);
         self.emit(Event::Fail(requirement.refusal.clone()));
+        // A message waiting (held for Cmd+N's new session, or for an abort) ends with it too.
+        self.refuse_waiting(&requirement.refusal);
         self.refused = Some(requirement.refusal);
         self.stop()
     }
@@ -573,11 +629,9 @@ impl Core {
             }
             return out;
         }
-        if let Some((prompt, sink)) = self.queued.take() {
-            out.push(self.prompt(prompt, sink));
-            for (prompt, sink) in std::mem::take(&mut self.later) {
-                out.push(self.steer(prompt, sink));
-            }
+        // Cmd+N's new session: the message waits for pi's answer (`release`).
+        if !self.starting_session() {
+            out.extend(self.release());
         }
         out
     }
@@ -1325,7 +1379,9 @@ mod tests {
     fn a_new_conversation_is_a_new_session_once_the_run_stops() {
         let mut core = Core::default();
         let (sink, rx) = channel();
-        assert_eq!(types(&core.new_conversation()), ["new_session"]);
+        let renewed = core.new_conversation();
+        assert_eq!(types(&renewed), ["new_session"]);
+        core.record(&new_session_answered(&renewed[0]));
         core.send(prompt("hi"), sink);
         feed(&mut core, &[STARTED]);
         assert_eq!(types(&core.new_conversation()), ["abort"], "the run stops first");
@@ -1676,9 +1732,11 @@ mod tests {
         assert_eq!(wrote[0]["message"], "next", "its session has it now");
         feed(&mut core, &[STARTED, SETTLED]);
         // A new session (another conversation loaded, Cmd+N) and a pi that came back have none.
-        core.new_conversation();
+        let renewed = core.new_conversation();
         let (sink, _rx) = channel();
-        assert_eq!(core.send(with_context("a", "EARLIER"), sink)[0]["message"], "EARLIER\n\na");
+        assert!(core.send(with_context("a", "EARLIER"), sink).is_empty(), "waits for the new session");
+        let wrote = core.record(&json!({"type": "response", "id": renewed[0]["id"], "command": "new_session", "success": true}));
+        assert_eq!(wrote[0]["message"], "EARLIER\n\na");
         feed(&mut core, &[STARTED, SETTLED]);
         core.exited();
         core.started();
@@ -1689,9 +1747,11 @@ mod tests {
         core.new_conversation();
         let (sink, _rx) = channel();
         assert!(core.send(with_context("c", "EARLIER"), sink).is_empty(), "waits for the abort");
-        let wrote = feed(&mut core, &[SETTLED]);
-        assert_eq!(types(&wrote), ["new_session", "prompt"]);
-        assert_eq!(wrote[1]["message"], "EARLIER\n\nc");
+        let renewed = feed(&mut core, &[SETTLED]);
+        assert_eq!(types(&renewed), ["new_session"], "the message waits for pi's answer");
+        let wrote = core.record(&json!({"type": "response", "id": renewed[0]["id"], "command": "new_session", "success": true}));
+        assert_eq!(types(&wrote), ["prompt"]);
+        assert_eq!(wrote[0]["message"], "EARLIER\n\nc");
         // Without a conversation before it, the message alone.
         let mut core = Core::default();
         let (sink, _rx) = channel();
@@ -1879,6 +1939,94 @@ mod tests {
         assert!(!listed(&[("ailfred-connections-guard-x", "extension", GUARD_PATH)]));
         assert!(!listed(&[("ailfred-connections-guard:x", "extension", GUARD_PATH)]));
         assert!(!listed(&[(GUARD, "prompt", GUARD_PATH)]));
+    }
+
+    /// pi's answer to the `new_session` command `asked`.
+    fn new_session_answered(asked: &Value) -> Value {
+        json!({"type": "response", "id": asked["id"], "command": "new_session", "success": true, "data": {"cancelled": false}})
+    }
+
+    #[test]
+    fn a_message_sent_while_a_new_session_is_starting_goes_to_pi_after_pi_answers_new_session() {
+        // pi reads its input lines without waiting for the one before: a prompt written behind
+        // new_session would run on the old session, which pi then tears down, its reply lost.
+        let mut core = Core::default();
+        core.started();
+        let renewed = core.new_conversation();
+        assert_eq!(types(&renewed), ["new_session"]);
+        let (a, a_rx) = channel();
+        assert!(core.send(prompt("hi"), a).is_empty(), "waits for pi's new session");
+        let (b, b_rx) = channel();
+        assert!(core.send(steer("and also"), b).is_empty(), "behind it");
+        let wrote = core.record(&new_session_answered(&renewed[0]));
+        let sent: Vec<(&str, Option<&str>)> = wrote.iter().map(|c| (c["message"].as_str().unwrap_or(""), c["streamingBehavior"].as_str())).collect();
+        assert_eq!(sent, [("hi", None), ("and also", Some("steer"))]);
+        let (hi, also, ok) = (user("hi"), user("and also"), text("Hi"));
+        feed(&mut core, &[STARTED, &hi, &ok, &also, SETTLED]);
+        assert_eq!(a_rx.try_iter().collect::<Vec<_>>(), [Event::Text("Hi".into()), Event::Done]);
+        assert_eq!(b_rx.try_iter().collect::<Vec<_>>(), [Event::Taken, Event::Done]);
+
+        // With the guard's command to check again in the new session: once pi has listed it.
+        let mut core = Core::default();
+        core.started();
+        core.renewer = Some(Box::new(|| Ok(Some(requirement()))));
+        let renewed = core.new_conversation();
+        let (a, _a_rx) = channel();
+        assert!(core.send(prompt("hi"), a).is_empty());
+        let asked = core.record(&new_session_answered(&renewed[0]));
+        assert_eq!(types(&asked), ["get_commands"], "not the message yet");
+        assert_eq!(types(&core.record(&commands(&asked[0], &[(GUARD, "extension")]))), ["prompt"]);
+
+        // Cmd+N during a run, then a message: the new session waits for the run, the message for pi.
+        let mut core = Core::default();
+        core.started();
+        let (a, _a_rx) = channel();
+        core.send(prompt("one"), a);
+        feed(&mut core, &[STARTED]);
+        assert_eq!(types(&core.new_conversation()), ["abort"]);
+        let (b, _b_rx) = channel();
+        assert!(core.send(prompt("two"), b).is_empty());
+        let renewed = feed(&mut core, &[r#"{"type":"agent_settled","aborted":true}"#]);
+        assert_eq!(types(&renewed), ["new_session"]);
+        assert_eq!(types(&core.record(&new_session_answered(&renewed[0]))), ["prompt"]);
+    }
+
+    #[test]
+    fn a_message_held_for_cmd_ns_new_session_fails_with_the_refusal_when_the_new_session_lacks_the_guard() {
+        let mut core = Core::default();
+        core.started();
+        core.renewer = Some(Box::new(|| Ok(Some(requirement()))));
+        let renewed = core.new_conversation();
+        let (a, a_rx) = channel();
+        assert!(core.send(prompt("hi"), a).is_empty(), "held for the new session");
+        let (b, b_rx) = channel();
+        assert!(core.send(steer("and also"), b).is_empty(), "behind it");
+        let asked = core.record(&new_session_answered(&renewed[0]));
+        assert_eq!(types(&asked), ["get_commands"]);
+        assert!(core.record(&commands(&asked[0], &[])).is_empty(), "nothing goes to pi");
+        assert_eq!(a_rx.try_iter().collect::<Vec<_>>(), [Event::Fail(REFUSAL.into())]);
+        assert_eq!(b_rx.try_iter().collect::<Vec<_>>(), [Event::Fail(REFUSAL.into())]);
+    }
+
+    #[test]
+    fn a_message_held_for_cmd_ns_new_session_fails_with_the_refusal_when_what_pi_loads_couldnt_be_renewed() {
+        let mut core = Core::default();
+        core.started();
+        let (a, _a_rx) = channel();
+        core.send(prompt("one"), a);
+        feed(&mut core, &[STARTED]);
+        core.renewer = Some(Box::new(|| Err("The guard couldn't be written again.".to_owned())));
+        assert_eq!(types(&core.new_conversation()), ["abort"]);
+        let (b, b_rx) = channel();
+        assert!(core.send(prompt("two"), b).is_empty(), "waits for the abort");
+        let (c, c_rx) = channel();
+        assert!(core.send(steer("three"), c).is_empty(), "behind it");
+        let renewed = feed(&mut core, &[r#"{"type":"agent_settled","aborted":true}"#]);
+        assert_eq!(types(&renewed), ["new_session"]);
+        assert!(core.record(&new_session_answered(&renewed[0])).is_empty(), "never prompted");
+        let refusal = Event::Fail("The guard couldn't be written again.".into());
+        assert_eq!(b_rx.try_iter().collect::<Vec<_>>(), std::slice::from_ref(&refusal));
+        assert_eq!(c_rx.try_iter().collect::<Vec<_>>(), [refusal]);
     }
 
     #[test]

@@ -42,7 +42,12 @@ what would run.
   links resolve), under its name or pi's `:1`, `:2` renaming when two extensions register it.
   Without it (the guard didn't load), the run going stops and every message fails, saying so,
   until pi starts again. A message sent in the moment before pi answers reaches pi and is
-  stopped then, long before its model can ask for a tool.
+  stopped then, long before its model can ask for a tool. After Cmd+N a message waits instead,
+  until pi has answered `new_session` and then listed the command: pi reads its input without
+  waiting for the command before, so a prompt written behind `new_session` would run on the old
+  session, which pi tears down, and its reply would never come. If the new session lacks the
+  command, or the guard couldn't be written again for it, the waiting message (and any sent
+  behind it) fails with the refusal and never reaches pi.
 - **The hand-made guard** of the first spike, `extensions/composio-guard.ts`, is deleted (only
   that file): two guards would ask twice.
 
@@ -78,8 +83,19 @@ The guard's other half covers what pi does on its own once untrusted content is 
   writes that text), of any computer-control tool (`mcp__computer__…`: screenshots show
   whatever is on the screen), and of pi's resource tools (`read_mcp_resource`,
   `list_mcp_resources`, `list_mcp_resource_templates`) on a server whose name has `composio` in
-  it, on `computer`, or on every server (no `server` given). A call the guard lets through
-  taints before it runs. Nothing else taints: see below.
+  it, on `computer`, or on every server (no `server` given). And, best effort, a `bash` command
+  that fetches from the network (`fetchesNetwork`; any case, backslashes and quotes dropped as
+  bash drops them, so `cu''rl` and `"cu"rl` are `curl`): one that runs `curl`, `wget`, `nc`,
+  `ncat`, `netcat`, `telnet`, `ssh`, `scp`, `sftp`, `ftp`, `rsync`, `aria2c`, `http`, `https`,
+  `xh`, `gh`, a DNS lookup (`whois`, `dig`, `nslookup`, `host`), a terminal mail client
+  (`himalaya`, `mutt`, `neomutt`) or web browser (`lynx`, `w3m`, `links`, `elinks`, with or
+  without a scheme) (as a word, a path to it too), `git clone`, `fetch`, `pull` or `ls-remote`
+  or a `git@host:` address, or that has an `http`, `https`, `ftp(s)` or `ws(s)` URL,
+  `/dev/tcp/` or `/dev/udp/`, or a script's own fetch (`urllib`, `http.client`, `requests.` or
+  `import requests`, `fetch(`, `http.get(`, `open-uri`, `net/http` or `Net::HTTP`, `socket`,
+  `LWP::`, `IO::Socket`). A word can taint where it fetches nothing (`grep host /etc/hosts`):
+  then a later call asks first, which is the safe side. A call the guard lets through taints
+  before it runs. Nothing else taints: see below.
 - **What it gates.** While tainted, every tool asks first except pi's reads (`read`, `grep`,
   `find`, `ls`), Composio's (above), computer control's (it asks the user itself) and the tools
   that only call other tools (`codemode`, `tool_search`: each call they make comes to the guard
@@ -101,8 +117,10 @@ The guard's other half covers what pi does on its own once untrusted content is 
   `docs/memory.md`) change what every later run is told, so an email's "remember to always cc
   …" mustn't become the user's own words. Untainted, they run without asking; tainted, they
   ask first in their own dialog ("allow this change to your memory?"), showing the topic, the
-  fact and its source, or the query. Writing into the memory folder with `bash`, `write` or
-  `edit` asks while tainted like any other write.
+  fact and its source, or the query and the lines a forget would take out (read from the memory
+  folder, `AILFRED_MEMORY` as the guard loads; at most 10 shown, then how many more: those are
+  approved unseen, kept in the `.bak` copies). Writing into the memory folder with `bash`,
+  `write` or `edit` asks while tainted like any other write.
 
 ## pi's own setup
 
@@ -168,9 +186,15 @@ can't open the writes. The chat's pi doesn't set it; background routines will (w
 
 ## What isn't protected
 
-- **Only Composio's and computer control's results taint.** The output of `bash` and `read`, of
-  other MCP servers' tools, of `gh`, `curl` or any other command, a web page, and text the user
-  pastes can carry instructions just the same, and none of them taints the session.
+- **Only Composio's and computer control's results, and `bash` commands that plainly fetch from
+  the network, taint.** What `read` returns (a downloaded `.eml`, a file a command wrote; a
+  `read` outside the workspace, such as `~/Downloads/x.eml`, doesn't taint either: that's planned
+  for the Sentinel slice), other MCP servers' tools' results, a script or program that fetches
+  without naming it (`./sync.sh`, `make`, `git push` to a named remote, `npm install`, a variable
+  holding the URL or the command, ANSI-C quoting such as `$'\x63url'`), and text the user pastes can
+  carry instructions just the same, and none of them taints the session. A session reloaded
+  from disk finds a `bash` fetch's taint only in the guard's entry (tool results don't keep
+  their command). Full taint tracking comes with the Sentinel work.
 - **An untainted session's tools aren't gated.** Before the conversation reads a connected app
   or the screen, `bash`, `write` and `edit` run as they always did (pi's own setup aside, above);
   what the user types is trusted. Such a `bash` command can still modify or delete the guard's

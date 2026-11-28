@@ -172,18 +172,18 @@ impl Model for Claude {
 /// The system prompt with the user's memory in `memory` (its folder), read now: [`SYSTEM_PROMPT`]
 /// alone when nothing is remembered.
 pub fn system_prompt(memory: &Path) -> String {
-    let remembered = ailfred_core::memory::contents(memory);
+    let remembered = ailfred_core::memory::contents(memory, ailfred_core::memory::Reader::NoTools);
     if remembered.is_empty() {
         return SYSTEM_PROMPT.to_owned();
     }
     format!("{SYSTEM_PROMPT}\n\n{MEMORY_NOTE}\n\n{remembered}")
 }
 
-/// What Claude is told of the memory: no tools here, so it reads it and can't change it.
-const MEMORY_NOTE: &str = "What you remember about the user follows: their own notes about their life. \
-Use it when it helps. You can't save, change or read more of it here: when the user asks you to remember or \
-forget something, say that pi (picked with the model picker beside Send) can, or that they can edit MEMORY.md \
-themselves.";
+/// What Claude is told of the memory: no tools here, so `MEMORY.md` (as it follows) is all it
+/// gets, and it can't change it.
+const MEMORY_NOTE: &str = "What you remember about the user follows. Use it when it helps. It is all of the memory \
+you have here, and you can't save or change it: when the user asks you to remember or forget something, say that \
+pi (picked with the model picker beside Send) can, or that they can edit MEMORY.md themselves.";
 
 /// Runs `request` on `backend` with `system` as its system prompt in the calling thread,
 /// reporting to `sink`: `Done` or `Fail` ends it (unless `run` was cancelled, which ends it

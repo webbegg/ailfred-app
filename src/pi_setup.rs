@@ -1012,9 +1012,7 @@ process.stdout.write(JSON.stringify(out));
         assert!(saved.contains("Riverside"), "saved: {saved}");
 
         engine.new_conversation(|| Ok(()));
-        // As a user would: a message sent the instant pi was asked for its new session got no
-        // reply at all (seen once, separate from the memory; to look into on its own).
-        std::thread::sleep(Duration::from_secs(5));
+        // As a user would: the next message at once (it waits for pi's new session).
         let text = reply(&mut engine, "Which school does my daughter go to? Answer in a few words.");
         assert!(text.contains("Riverside"), "{text}");
     }
