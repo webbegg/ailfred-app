@@ -113,5 +113,11 @@ _Avoid_: API, daemon
 A window (menu: **Open Web View**) showing the conversation in the chat with the web page in `web/`, live, the server off or on (`docs/web-view.md`).
 _Avoid_: browser window, web client (in UI copy)
 
+**Routine**:
+Instructions pi runs on its own on a schedule (a local time on some weekdays), read-only, in a pi
+of its own, its result saved as a conversation of its own (`docs/routines.md`). The built-in one
+is the **morning brief**, off until turned on.
+_Avoid_: job, task, automation
+
 **Host**:
 The windowless app at the root (`main.rs`) that owns every window, the tray and the shortcuts.

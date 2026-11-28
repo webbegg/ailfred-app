@@ -175,7 +175,7 @@ pub struct Requirement {
 
 impl Requirement {
     /// pi's `get_commands` lists it: an extension's, by its name, from its file.
-    fn listed_in(&self, record: &Value) -> bool {
+    pub fn listed_in(&self, record: &Value) -> bool {
         let named = |name: &str| name == self.command || name.strip_prefix(self.command.as_str()).and_then(|n| n.strip_prefix(':')).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
         let ours = |c: &Value| c["source"] == "extension" && c["name"].as_str().is_some_and(named) && c["sourceInfo"]["path"].as_str().is_some_and(|p| self.paths.iter().any(|q| q == p));
         record["success"] == true && record["data"]["commands"].as_array().is_some_and(|commands| commands.iter().any(ours))

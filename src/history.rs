@@ -49,6 +49,10 @@ pub const VERSION: u32 = 1;
 pub const RECENT: usize = 10;
 /// A conversation without a title shows the start of its first message, this many characters.
 const LABEL_CHARS: usize = 40;
+/// What Recent shows before a routine's conversation.
+pub const ROUTINE_MARK: &str = "◷ ";
+/// [`ROUTINE_MARK`]'s sign.
+const ROUTINE_MARK_CHAR: char = '◷';
 /// What a conversation without text (only a capture) is called.
 const LABEL_CAPTURE: &str = "Screenshot";
 /// What earlier saves put under a reply that was streaming when Ailfred quit (it's
@@ -131,6 +135,11 @@ pub struct Saved {
     pub session: Option<SavedSession>,
     #[serde(default, deserialize_with = "lenient_list")]
     pub messages: Vec<SavedMessage>,
+    /// The routine whose run it is (`routines`), by id: what it says came from the connected
+    /// apps, so continuing it starts tainted, and Recent marks it. A build from before routines
+    /// reads it as any conversation.
+    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    pub routine: Option<String>,
 }
 
 /// What to write: the conversation, and the PNG bytes of its captures by relative path (a file
@@ -152,12 +161,14 @@ pub struct Meta {
     pub next_png: usize,
     /// A title was asked for in this run: it's asked once.
     pub title_asked: bool,
+    /// The routine whose run it is ([`Saved::routine`]).
+    pub routine: Option<String>,
 }
 
 impl Meta {
     /// A new conversation: a fresh id, no title.
     pub fn fresh() -> Meta {
-        Meta { id: new_id(), created: now_secs(), title: None, title_by_user: false, next_png: 0, title_asked: false }
+        Meta { id: new_id(), created: now_secs(), title: None, title_by_user: false, next_png: 0, title_asked: false, routine: None }
     }
 }
 
@@ -172,7 +183,16 @@ pub struct Entry {
 /// The entry for a saved conversation; None if it has no message (nothing to show or restore).
 pub fn entry_of(id: &str, saved: &Saved) -> Option<Entry> {
     let first = saved.messages.first()?;
-    Some(Entry { id: id.to_owned(), label: label(saved.title.as_deref(), &first.text), updated: saved.updated })
+    // The mark says the file names a routine: a title or message of the user's that starts with
+    // it loses it, so it can't pass for one.
+    let mut label = label(saved.title.as_deref(), &first.text).trim_start_matches(|c: char| c == ROUTINE_MARK_CHAR || c.is_whitespace()).to_owned();
+    if label.is_empty() {
+        label = LABEL_CAPTURE.into();
+    }
+    if saved.routine.is_some() {
+        label.insert_str(0, ROUTINE_MARK);
+    }
+    Some(Entry { id: id.to_owned(), label, updated: saved.updated })
 }
 
 /// What the menu shows: the title, else the start of the first message (cut with "…").

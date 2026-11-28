@@ -25,6 +25,7 @@ mod icons;
 mod keychain;
 mod quick_input;
 mod reply_view;
+mod routines;
 mod screens;
 mod link;
 mod server;
@@ -136,6 +137,8 @@ pub struct Host {
     /// pi started before computer control was last switched: its tools are out of date, so it
     /// starts again for the next message.
     pi_stale: bool,
+    /// The routines (Settings' and the timer's too); None only in the placeholder host.
+    routines: Option<routines::Shared>,
 }
 
 /// Something for the chat, wherever it is.
@@ -807,6 +810,13 @@ impl Host {
     }
 
     fn show_loaded(&mut self, loaded: history::Loaded) {
+        // A routine's run waiting to be read is read.
+        if self.status.opened(&loaded.id) {
+            if let Some(tray) = &mut self.tray {
+                tray.set_unread(None);
+            }
+            self.show_status();
+        }
         self.chat_started = true;
         self.load_into_chat(loaded);
         // Mid-move, its arrival shows it.
@@ -1031,6 +1041,67 @@ impl Host {
         self.feed_chat();
     }
 
+    /// Runs routine `id` now, off the main thread, in a pi of its own (`routines::execute`):
+    /// on its schedule (the timer, `by_hand` false) or Run now. One running already isn't
+    /// started again. What comes is saved as a conversation (`routine_finished`).
+    pub fn run_routine(&mut self, id: String, by_hand: bool) {
+        let (Some(shared), Some(handle)) = (self.routines.clone(), self.handle.clone()) else { return };
+        let Some(routine) = shared.get().get(&id).cloned() else { return };
+        if !shared.start(&id) {
+            eprintln!("Ailfred: routine {id} is running already");
+            return;
+        }
+        eprintln!("Ailfred: routine {id} starts ({})", if by_hand { "run now" } else { "on its schedule" });
+        self.routines_changed();
+        std::thread::spawn(move || {
+            let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+            let at = history::now_secs() as i64;
+            let finished = routines::execute(&shared, &routine, &pi_data(&home), &home, at);
+            eprintln!("Ailfred: routine {} ended: {} ({} tokens) {}", routine.id, finished.outcome.label(), finished.tokens, finished.reason);
+            handle.update(move |host, _| host.routine_finished(routine, at, by_hand, finished));
+        });
+    }
+
+    /// A routine's run is over: it's saved as a conversation of its own, its last run kept, the
+    /// menu-bar icon marks it until it's opened (and the menu leads to it), and a notification
+    /// says so.
+    fn routine_finished(&mut self, routine: ailfred_core::routine::Routine, at: i64, by_hand: bool, finished: ailfred_core::routine::run::Finished) {
+        use ailfred_core::routine::{LastRun, Outcome};
+        let Some(shared) = self.routines.clone() else { return };
+        shared.stop(&routine.id);
+        let zone = ailfred_core::routine::schedule::Local;
+        let id = history::new_id();
+        let title = routines::title(&routine, &zone, at);
+        if let Some(writer) = &self.writer {
+            writer.save(routines::delivery(&routine, &finished, at, by_hand, &zone, id.clone()));
+        }
+        let last = LastRun { at, outcome: finished.outcome, reason: finished.reason.clone(), tokens: finished.tokens, conversation: Some(id.clone()), transient: finished.transient };
+        shared.update(|routines| {
+            if let Some(kept) = routines.get_mut(&routine.id) {
+                kept.last = Some(last);
+            }
+        });
+        let what = if finished.outcome == Outcome::Ok { format!("{title} is ready") } else { format!("{title}: {}", finished.outcome.label()) };
+        self.status.routine_came(&id, &what);
+        if let Some(tray) = &mut self.tray {
+            tray.set_unread(Some((&id, &title)));
+        }
+        self.show_status();
+        let (subtitle, body) = routines::notice(&routine, &finished, &title);
+        routines::notify(&subtitle, &body);
+        self.routines_changed();
+    }
+
+    /// Settings shows the routines' runs as they are now.
+    fn routines_changed(&self) {
+        if let Some(ui) = &self.settings_ui {
+            ui.update(|ui, tx| {
+                ui.routines_changed();
+                tx.animated();
+            });
+        }
+    }
+
     /// The chat feeds the hub while the server runs or the web view is open, and only then.
     fn feed_chat(&mut self) {
         if let Some(feed) = self.feeding.need(self.server.is_some() || self.web_view.is_some()) {
@@ -1249,9 +1320,18 @@ impl Host {
             Action::Quit => {
                 // Its discovery file goes with it.
                 self.server = None;
+                // A routine's pi doesn't go on, unbudgeted, without Ailfred (a second at most).
+                if let Some(routines) = &self.routines
+                    && !routines.stop_runs(routines::QUIT_WAIT)
+                {
+                    eprintln!("Ailfred: a routine's pi didn't stop in time");
+                }
                 // What's queued to be saved is written first (a moment at most).
                 if let Some(writer) = &self.writer {
                     writer.flush(Duration::from_secs(2));
+                }
+                if let Some(routines) = &self.routines {
+                    routines.flush(Duration::from_secs(2));
                 }
                 tx.quit()
             }
@@ -1318,6 +1398,7 @@ fn host_init() -> Host {
         web_view_joined: 0,
         web_view_windows: web_view::Windows::default(),
         pi_stale: false,
+        routines: None,
     }
 }
 
@@ -1477,7 +1558,10 @@ fn main() {
         let local_server = settings.local_server();
         let initial_shortcuts = Some((settings.shortcut(), settings.quick_shortcut()));
         let (capture_shortcut, quick_shortcut) = (HotKey::capture(), HotKey::quick_input());
-        let ui = SettingsUi::new(settings, handle.clone(), capture_shortcut.clone(), quick_shortcut.clone());
+        // The routines, from their file: Settings shows and changes them, the timer runs them.
+        let routines = routines::Shared::open(routines::path_now());
+        let ui = SettingsUi::new(settings, handle.clone(), capture_shortcut.clone(), quick_shortcut.clone(), routines.clone());
+        let host_routines = routines.clone();
         let hidden = WindowOptions { visible: false, resizable: false, min_size: Some((0.0, 0.0)), ..Default::default() };
         let (settings_ui, settings_window) = app.window(
             WindowSpec::new("settings", AppSpec::new("Ailfred Settings", settings_ui::SIZE, SettingsUi::placeholder, settings_ui::view))
@@ -1561,6 +1645,7 @@ fn main() {
             web_view_joined: 0,
             web_view_windows: web_view::Windows::default(),
             pi_stale: false,
+            routines: Some(host_routines.clone()),
         });
         // Runs on the main thread at the loop's first turn: the status item needs a running NSApp,
         // and runtime shortcut registration needs the host started.
@@ -1574,6 +1659,15 @@ fn main() {
             if local_server {
                 host.set_local_server(true);
             }
+            // Once the connected apps are set: a routine due now (caught up at launch) runs.
+            let timer = host.handle.clone();
+            routines::start_timer(routines.clone(), pi_setup::connections::now, move |id| {
+                if let Some(timer) = &timer {
+                    timer.update(move |host, _| host.run_routine(id, false));
+                }
+            });
+            let woken = routines.clone();
+            routines::wake::observe(move || woken.woke(history::now_secs() as i64));
         });
         // Off the UI thread: both talk to system services.
         std::thread::spawn(move || {

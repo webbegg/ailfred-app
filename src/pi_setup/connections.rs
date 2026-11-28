@@ -21,6 +21,9 @@ pub const URL: &str = "https://connect.composio.dev/mcp";
 const GUARD_FILE: &str = "ailfred-connections-guard.js";
 /// The command the guard registers in pi: pi lists it (`get_commands`) once the guard loaded.
 pub const GUARD_COMMAND: &str = "ailfred-connections-guard";
+/// The variable that, set to `readonly` in pi's environment, has the guard block every write
+/// without asking (routines set it).
+pub const MODE: &str = "AILFRED_CONNECTIONS";
 /// The guard made by hand before this one: left there, it would ask a second time.
 const HAND_MADE_GUARD: &str = "composio-guard.ts";
 /// How long signing in may take, the browser's part included (pi's default).
@@ -57,19 +60,22 @@ pub fn now() -> bool {
 /// the guard written whole, every Composio server ([`composio_servers`]) is taken out, the
 /// user's own too, and the error names them.
 pub(super) fn apply(layout: &Layout, on: bool) -> io::Result<()> {
+    // One at a time, with every other change to mcp.json (computer control's server too): the
+    // chat's pi, Settings and a routine's run each write the guard and mcp.json.
+    let held = super::lock_mcp_json();
     if let Err(e) = guard(layout) {
         let mut names = read_servers(layout).map(|config| composio_servers(&config)).unwrap_or_default();
         if !names.iter().any(|n| n == SERVER) {
             names.push(SERVER.to_owned());
         }
-        let out = names.iter().try_for_each(|name| super::set_server(layout, name, None, "the connected apps' server"));
+        let out = names.iter().try_for_each(|name| super::set_server_held(&held, layout, name, None, "the connected apps' server"));
         let left = match out {
             Ok(()) => format!("so Composio's servers ({}) were left out of pi's mcp.json", names.join(", ")),
             Err(out) => format!("and Composio's servers ({}) couldn't be left out of pi's mcp.json either: {out}", names.join(", ")),
         };
         return Err(io::Error::new(e.kind(), format!("the connected apps' guard couldn't be written to {} ({e}), {left}", layout.agent.join("extensions").join(GUARD_FILE).display())));
     }
-    super::set_server(layout, SERVER, on.then(entry), "the connected apps' server")
+    super::set_server_held(&held, layout, SERVER, on.then(entry), "the connected apps' server")
 }
 
 /// The guard in pi's extensions under `data` again, checked byte for byte, as before pi starts:
@@ -297,6 +303,38 @@ mod tests {
         apply(&fresh, false).unwrap();
         assert!(!fresh.agent.join("mcp.json").exists());
         assert!(!configured(&root.join("fresh")) && !configured(&root.join("nowhere")));
+    }
+
+    #[test]
+    fn the_chats_pi_settings_and_routines_writing_mcp_json_at_once_keep_every_change() {
+        let root = scratch("connections-race");
+        let layout = Layout::under(&root.join("data"));
+        std::fs::create_dir_all(&layout.agent).unwrap();
+        let mcp = layout.agent.join("mcp.json");
+        for round in 0..20 {
+            std::fs::write(&mcp, r#"{"mcpServers":{"mine":{"command":"x"}}}"#).unwrap();
+            let threads: Vec<_> = (0..6)
+                .map(|n| {
+                    let layout = Layout::under(&root.join("data"));
+                    std::thread::spawn(move || {
+                        if n == 0 {
+                            apply(&layout, true)
+                        } else {
+                            crate::pi_setup::set_server(&layout, &format!("s{n}"), Some(json!({"url": format!("http://127.0.0.1:{n}/mcp")})), "a test server")
+                        }
+                    })
+                })
+                .collect();
+            for (n, thread) in threads.into_iter().enumerate() {
+                thread.join().unwrap().unwrap_or_else(|e| panic!("round {round}, writer {n}: {e}"));
+            }
+            let servers = settings(&mcp)["mcpServers"].clone();
+            for name in ["mine", "composio", "s1", "s2", "s3", "s4", "s5"] {
+                assert!(servers.get(name).is_some(), "round {round}: {name} was lost: {servers}");
+            }
+        }
+        let left: Vec<_> = std::fs::read_dir(&layout.agent).unwrap().filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("mcp.json.")).collect();
+        assert!(left.is_empty(), "no temporary file stays: {left:?}");
     }
 
     #[test]

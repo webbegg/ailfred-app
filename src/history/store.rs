@@ -138,6 +138,8 @@ pub struct Loaded {
     pub messages: Vec<LoadedMessage>,
     /// The number the next capture's file takes (past every one the file mentions).
     pub next_png: usize,
+    /// The routine whose run it is.
+    pub routine: Option<String>,
 }
 
 /// Reads conversation `id` from `dir`; None if there's no such readable file, or no message in it.
@@ -170,7 +172,7 @@ pub fn load(dir: &Path, id: &str) -> Option<Loaded> {
         })
         .collect();
     let session = saved.session.filter(|s| !s.id.is_empty()).map(|s| (s.id, s.after_message));
-    Some(Loaded { id: id.to_owned(), created: saved.created, title: saved.title, title_by_user: saved.title_by_user, session, messages, next_png })
+    Some(Loaded { id: id.to_owned(), created: saved.created, title: saved.title, title_by_user: saved.title_by_user, session, messages, next_png, routine: saved.routine })
 }
 
 /// `<id>/<n>.png`'s `n`.

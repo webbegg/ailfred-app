@@ -70,6 +70,7 @@ impl Chat {
             title_by_user: self.conv.title_by_user,
             session,
             messages,
+            routine: self.conv.routine.clone(),
         };
         Some(history::Snapshot { saved, pngs })
     }
@@ -154,6 +155,7 @@ impl Chat {
             title_by_user: loaded.title_by_user,
             next_png: loaded.next_png,
             title_asked: false,
+            routine: loaded.routine,
         };
         let mut to_decode = Vec::new();
         for (id, read) in (LOCAL_IDS..).zip(loaded.messages) {

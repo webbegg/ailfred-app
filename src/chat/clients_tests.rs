@@ -194,7 +194,7 @@ fn a_run_id_used_before_cmd_n_stays_used_when_the_conversation_is_picked_back() 
     c.reply_event(last_token(&c), Event::Done, Instant::now());
     let old = thread(&c);
     c.start_over();
-    c.load(crate::history::Loaded { id: old.clone(), created: 1, title: None, title_by_user: false, session: None, messages: Vec::new(), next_png: 0 });
+    c.load(crate::history::Loaded { id: old.clone(), created: 1, title: None, title_by_user: false, session: None, messages: Vec::new(), next_png: 0, routine: None });
     assert_eq!(thread(&c), old);
     assert_eq!(send(&mut c, "c1", "again", &[]).status, 409, "c1 was used in this thread");
     assert_eq!(c.command(command::retry(&old, "c2", "c1"), Instant::now()).status, 202, "the reply is still known by its live run id");
@@ -222,7 +222,7 @@ fn picking_another_conversation_from_recent_after_cmd_n_makes_it_the_thread_clie
     got(&rx);
     let other = "20240101-000000-0009";
     let message = crate::history::LoadedMessage { text: "x".into(), files: Vec::new(), pngs: Vec::new(), reply: None };
-    c.load(crate::history::Loaded { id: other.into(), created: 1, title: None, title_by_user: false, session: None, messages: vec![message], next_png: 0 });
+    c.load(crate::history::Loaded { id: other.into(), created: 1, title: None, title_by_user: false, session: None, messages: vec![message], next_png: 0, routine: None });
     assert_eq!(last_snapshot(&got(&rx)), (other.to_owned(), vec![format!("{other}-0-user")]));
     assert_eq!(thread(&c), other);
     assert_eq!(c.command(command::send(&minted, "c1", &[], "hi", &[]), Instant::now()).status, 409, "the new one Cmd+N made is gone");
@@ -601,7 +601,7 @@ fn a_conversation_left_with_cmd_n_and_picked_back_is_its_thread_again_for_client
     c.start_over();
     got(&rx);
     // Picked from Recent: the one still here goes on (its messages aren't read again).
-    c.load(crate::history::Loaded { id: old.clone(), created: 1, title: None, title_by_user: false, session: None, messages: Vec::new(), next_png: 0 });
+    c.load(crate::history::Loaded { id: old.clone(), created: 1, title: None, title_by_user: false, session: None, messages: Vec::new(), next_png: 0, routine: None });
     let (thread_id, ids) = snapshot_of(&got(&rx)[0]);
     assert_eq!((thread_id.as_str(), ids.len()), (old.as_str(), 1), "{ids:?}");
     assert_eq!(thread(&c), old);

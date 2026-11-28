@@ -102,6 +102,9 @@ pub struct Tray {
     permission: MenuItem,
     permission_shown: bool,
     can_login: bool,
+    /// A routine's conversation not opened yet, at the top ("Open Morning brief — …"), while
+    /// there is one.
+    unread: Option<MenuItem>,
     /// "Stop Controlling the Mac", at the top while the model controls it.
     stop_computer: MenuItem,
     controlling: bool,
@@ -190,6 +193,7 @@ impl Tray {
             permission,
             permission_shown: false,
             can_login,
+            unread: None,
             stop_computer,
             controlling: false,
             glyph: Glyph::Plain,
@@ -242,6 +246,22 @@ impl Tray {
         };
         if let Err(e) = item.set_accelerator(accelerator) {
             eprintln!("Ailfred: showing the shortcut in the menu failed: {e}");
+        }
+    }
+
+    /// A routine's conversation `id` waits to be read (`what` says so): an item at the top
+    /// opens it, as Recent's would. None: it's gone.
+    pub fn set_unread(&mut self, unread: Option<(&str, &str)>) {
+        if let Some(item) = self.unread.take()
+            && let Err(e) = self.menu.remove(&item)
+        {
+            eprintln!("Ailfred: updating the menu failed: {e}");
+        }
+        let Some((id, what)) = unread else { return };
+        let item = MenuItem::with_id(format!("{RECENT_PREFIX}{id}"), format!("Open {what}"), true, None);
+        match self.menu.insert(&item, 0) {
+            Ok(()) => self.unread = Some(item),
+            Err(e) => eprintln!("Ailfred: updating the menu failed: {e}"),
         }
     }
 
@@ -350,7 +370,7 @@ impl Glyph {
             Status::Thinking => Glyph::Thinking,
             Status::Working(_) => Glyph::Working,
             Status::NeedsYou(_) => Glyph::Asking,
-            Status::Replied => Glyph::Replied,
+            Status::Replied | Status::Routine(_) => Glyph::Replied,
             Status::Error(_) => Glyph::Failed,
         }
     }

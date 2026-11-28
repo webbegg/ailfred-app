@@ -337,10 +337,11 @@ impl Chat {
     /// The request that asks the model message `id` (None: no such message): the earlier
     /// messages whose reply came (done, or stopped with something) as the history. A turn is
     /// untrusted once any reply up to it read the connected apps or the screen, one with no text
-    /// of its own (left out of the history) included: what came after can carry what it read.
+    /// of its own (left out of the history) included: what came after can carry what it read. A
+    /// routine's conversation is untrusted from its first turn: a routine reads the connected apps.
     pub fn request_for(&self, id: u64, model: &str) -> Option<model::Request> {
         let at = self.messages.iter().position(|m| m.id == id)?;
-        let mut tainted = false;
+        let mut tainted = self.conv.routine.is_some();
         let turns: Vec<(u64, model::Turn)> = self.messages[..at]
             .iter()
             .filter_map(|m| {
