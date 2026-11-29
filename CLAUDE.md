@@ -38,6 +38,8 @@ own window) with Claude. Words used here and in the UI: see `CONTEXT.md`.
   `crates/rune-product` is an app's identity per build channel (name, id, URL scheme, folder:
   `com.ailfred` for stable, `com.ailfred.dev` for dev); the channel comes from the build
   (`AILFRED_CHANNEL`, set by `scripts/bundle-mac`), see `settings::product`.
+  `crates/rune-login` is launch at login (`SMAppService`, macOS 13+; unsupported elsewhere for
+  now); `src/login.rs` adds Ailfred's log lines.
 - `server.rs` (with `src/server/`) is the local server, off until Settings turns it on: other
   apps watch and drive the chat's conversation over AG-UI on `127.0.0.1` (`docs/local-server.md`);
   the chat feeds its hub, its commands reach the chat through the `Host`.
