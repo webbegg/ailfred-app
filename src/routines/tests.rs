@@ -205,15 +205,13 @@ fn a_run_that_didnt_end_well_leaves_a_short_entry_with_the_reason() {
 }
 
 #[test]
-fn the_notification_says_what_came_and_quotes_its_text_for_applescript() {
+fn the_notification_says_what_came() {
     let brief = Routine::morning_brief();
     let (title, body) = notice(&brief, &finished(Outcome::Ok, "", read_mail()), "Morning brief — Wed 25 Nov");
     assert_eq!(title, "Morning brief — Wed 25 Nov");
     assert!(body.contains("menu bar"), "{body}");
     let (_, body) = notice(&brief, &finished(Outcome::TimedOut, "It ran for more than 10 min and was stopped.", Vec::new()), "x");
     assert!(body.starts_with("Timed out: It ran for more than 10 min"), "{body}");
-    let script = notification_script("Say \"hi\" \\ there", "line one\nline two");
-    assert_eq!(script, "display notification \"line one line two\" with title \"Ailfred\" subtitle \"Say \\\"hi\\\" \\\\ there\"");
 }
 
 /// Run now of the brief with the real pi, as Ailfred runs it, in a scratch copy of its layout

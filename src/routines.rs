@@ -2,7 +2,7 @@
 //! ([`Shared`], written by a thread of its own), started by a timer thread when one is due
 //! ([`start_timer`]: it wakes for the next run, each minute, and on the Mac's wake), each run in
 //! a pi of its own, read-only ([`execute`]), and what came saved as a conversation of its own
-//! ([`delivery`]) with a notification ([`notify`]). What a routine is and when it runs is the
+//! ([`delivery`]) with a notification ([`notice`], shown by `crate::notify`). What a routine is and when it runs is the
 //! core's (`ailfred_core::routine`).
 
 use std::collections::{HashMap, HashSet};
@@ -378,24 +378,3 @@ pub fn notice(routine: &Routine, finished: &Finished, title: &str) -> (String, S
     (title.to_owned(), body)
 }
 
-/// AppleScript that shows a notification from Ailfred with `subtitle` and `body`.
-pub fn notification_script(subtitle: &str, body: &str) -> String {
-    // One line each, quoted for AppleScript; control characters as spaces.
-    let quoted = |text: &str| {
-        let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-        let cut: String = flat.chars().take(240).collect();
-        format!("\"{}\"", cut.replace('\\', "\\\\").replace('"', "\\\""))
-    };
-    format!("display notification {} with title \"Ailfred\" subtitle {}", quoted(body), quoted(subtitle))
-}
-
-/// Shows a notification (`osascript`, off the main thread). It's macOS's for the script, so
-/// clicking it opens nothing of Ailfred's; the menu bar's mark and Recent lead to the brief.
-pub fn notify(subtitle: &str, body: &str) {
-    let script = notification_script(subtitle, body);
-    std::thread::spawn(move || match std::process::Command::new("/usr/bin/osascript").arg("-e").arg(&script).output() {
-        Ok(out) if !out.status.success() => eprintln!("Ailfred: the routine's notification failed: {}", String::from_utf8_lossy(&out.stderr).trim()),
-        Err(e) => eprintln!("Ailfred: the routine's notification failed: {e}"),
-        Ok(_) => {}
-    });
-}

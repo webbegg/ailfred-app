@@ -51,8 +51,11 @@ own window) with Claude. Words used here and in the UI: see `CONTEXT.md`.
   is, its schedule, budget and run protocol are the core's `routine.rs` (`docs/routines.md`).
 - `main.rs` holds the `Host`: the windowless app that owns the overlay, the quick input, the chat
   window, the tray and the shortcuts, and routes the chat between side panel and window.
+- `notify.rs` (with `src/notify/`) shows Ailfred's notifications (a routine's result) through
+  UserNotifications in the bundled app, behind a `Center` trait tests stand in for, `osascript`
+  outside a bundle; a click opens its conversation through the `Host` (`docs/routines.md`).
 - macOS-only calls (`objc2-*`) stay in small modules (`capture.rs`, `login.rs`, `screens.rs`,
-  `app_env.rs`).
+  `app_env.rs`, `notify.rs`).
 
 ## Tests
 - Names are sentences about behaviour (`a_run_from_the_terminal_keeps_its_settings_apart…`).
