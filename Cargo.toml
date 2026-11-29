@@ -53,12 +53,18 @@ tray-icon = "0.26"
 ailfred-protocol = { path = "crates/ailfred-protocol", features = ["testing"] }
 
 # Rune ships patched copies of these crates; a dependency's `[patch]` doesn't apply to the
-# workspace that depends on it, so an app that builds Rune repeats them.
+# workspace that depends on it, so an app that builds Rune repeats them, all of them and from the
+# same checkout (`accesskit_macos`: VoiceOver reads Rune's headings). tests/rune_patches.rs fails
+# when this list and Rune's drift apart.
 [patch.crates-io]
 wgpu-hal = { path = "../_references/rune/vendor/wgpu-hal" }
+naga = { path = "../_references/rune/vendor/naga" }
 winit = { path = "../_references/rune/vendor/winit" }
+sctk-adwaita = { path = "../_references/rune/vendor/sctk-adwaita" }
 parley_engine = { path = "../_references/rune/vendor/parley_engine" }
 accesskit_windows = { path = "../_references/rune/vendor/accesskit_windows" }
+accesskit_atspi_common = { path = "../_references/rune/vendor/accesskit_atspi_common" }
+accesskit_macos = { path = "../_references/rune/vendor/accesskit_macos" }
 
 # Line tables keep backtraces small; full debug info for Rune costs many GB of RAM.
 [profile.dev]

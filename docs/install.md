@@ -13,6 +13,14 @@ its own window).
                                 7e3d2662b4b2ded3d350cbb6cb46db79d2fc2dd3)
    ```
 
+   After moving Rune to another commit, `scripts/check` fails (`tests/rune_patches.rs`) if
+   Rune's `[patch.crates-io]` list changed or a patch no longer applies. Copy Rune's list into
+   `Cargo.toml` with each path under `../_references/rune/` (Rune's `vendor/naga` is
+   `../_references/rune/vendor/naga` here). For a patch that no longer applies, bring the crate
+   and every crate released with it (naga goes with `naga-types`, `wgpu`, `wgpu-core`,
+   `wgpu-types`, `wgpu-naga-bridge` and the `wgpu-core-deps-*`) to the versions in Rune's own
+   `Cargo.lock`, one at a time: `cargo update -p <crate>@<now> --precise <Rune's version>`.
+
 2. Install the Rust toolchain in `rust-toolchain.toml` (rustup picks it up by itself).
 3. Once per Mac, make the signing identity:
 
