@@ -1,0 +1,9 @@
+[package]
+name = "rune-login"
+version = "0.1.0"
+edition = "2024"
+description = "Launch at login for a Rune app: SMAppService on macOS 13+, unsupported elsewhere for now."
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-service-management = "0.3.2"

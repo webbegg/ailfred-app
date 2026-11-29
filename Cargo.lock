@@ -140,11 +140,11 @@ dependencies = [
  "objc2-core-text",
  "objc2-foundation 0.3.2",
  "objc2-screen-capture-kit",
- "objc2-service-management",
  "objc2-web-kit",
  "png 0.18.1",
  "rune",
  "rune-kit",
+ "rune-login",
  "rune-product",
  "rune-secrets",
  "serde",
@@ -3483,6 +3483,14 @@ dependencies = [
  "rune-highlights",
  "rune-motion",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "rune-login"
+version = "0.1.0"
+dependencies = [
+ "objc2 0.6.5",
+ "objc2-service-management",
 ]
 
 [[package]]
