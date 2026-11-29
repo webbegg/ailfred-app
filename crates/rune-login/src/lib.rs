@@ -53,6 +53,8 @@ impl Status {
         }
     }
 
+    /// The service manager's raw status (macOS only, so this ties to `objc2-service-management`
+    /// 0.3); a value this crate doesn't know is [`Status::Unknown`].
     #[cfg(target_os = "macos")]
     pub fn from_service(status: objc2_service_management::SMAppServiceStatus) -> Status {
         use objc2_service_management::SMAppServiceStatus as S;
@@ -67,7 +69,7 @@ impl Status {
 }
 
 /// What [`register_if_needed`] did.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Registration {
     /// Left as it was: registered before, or turned off by the user.
     Left(Status),
@@ -78,7 +80,7 @@ pub enum Registration {
 }
 
 /// What [`set`] left.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     /// The status after the change (also after a failed one).
     pub now: Status,
