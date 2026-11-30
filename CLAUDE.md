@@ -25,7 +25,8 @@ own window) with Claude. Words used here and in the UI: see `CONTEXT.md`.
   tests can call them; views only draw state and send events back.
 - A Cargo workspace: the app at the root, and `crates/ailfred-core` with what doesn't draw: the
   conversation model (`reply.rs`), the engines (`pi.rs`, `mock_model.rs`), `spawn.rs`,
-  `turn.rs` and the memory's format (`memory.rs`: read, remember, forget; `docs/memory.md`). The core never depends on Rune or `objc2-*`; `main.rs` imports its modules, so
+  `turn.rs` and the memory's format (`memory.rs`: read, remember, forget, and the pane's overview, forget a line,
+  forget everything; `docs/memory.md`). The core never depends on Rune or `objc2-*`; `main.rs` imports its modules, so
   `crate::reply` and the rest read as before. UI state (text fields) stays in the app.
   `crates/ailfred-protocol` is the wire protocol later clients speak: the core's reply as AG-UI
   1.0 events and back, the commands, JSON Schemas and JSONL fixtures every client replays
@@ -49,6 +50,8 @@ own window) with Claude. Words used here and in the UI: see `CONTEXT.md`.
   pi's agent folder (plain JavaScript, tested from cargo with `node`): the connected apps'
   guard (`connections_guard.js`, `docs/connected-apps.md`), the memory (`memory.js`,
   `docs/memory.md`) and the latest-screenshot one.
+- `settings_ui.rs` (with `src/settings_ui/`) is the Settings window; its routines section and
+  editor are `routines.rs`, its memory switch and memory page `memory.rs`.
 - `routines.rs` (with `src/routines/`) keeps, times, runs and delivers the routines; what a routine
   is, its schedule, budget and run protocol are the core's `routine.rs` (`docs/routines.md`).
 - `main.rs` holds the `Host`: the windowless app that owns the overlay, the quick input, the chat

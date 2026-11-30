@@ -170,8 +170,12 @@ impl Model for Claude {
 }
 
 /// The system prompt with the user's memory in `memory` (its folder), read now: [`SYSTEM_PROMPT`]
-/// alone when nothing is remembered.
+/// alone when nothing is remembered, or with the memory switched off in Settings
+/// (`settings::memory_now`).
 pub fn system_prompt(memory: &Path) -> String {
+    if !crate::settings::memory_now() {
+        return SYSTEM_PROMPT.to_owned();
+    }
     let remembered = ailfred_core::memory::contents(memory, ailfred_core::memory::Reader::NoTools);
     if remembered.is_empty() {
         return SYSTEM_PROMPT.to_owned();

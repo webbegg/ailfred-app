@@ -4,7 +4,8 @@
 //! Recording is on (with the way to System Settings), whether the model may control the Mac (and
 //! then whether Accessibility is on), whether it may use the connected apps (and whether pi is
 //! signed in to Composio), whether apps on this Mac may reach the conversation (the local
-//! server), and whether animations play under the system's Reduce Motion.
+//! server), whether Ailfred remembers what the user tells it (with the memory page:
+//! `settings_ui/memory.rs`), and whether animations play under the system's Reduce Motion.
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -17,6 +18,7 @@ use crate::keychain;
 use crate::model;
 use crate::settings::{HotKey, Settings, ShortcutFor};
 
+mod memory;
 mod routines;
 
 /// The window's size in points.
@@ -77,6 +79,14 @@ pub struct SettingsUi {
     /// The routines Run now asked for.
     #[cfg(test)]
     ran: Vec<String>,
+    /// Settings' memory switch, and the memory page.
+    memory_on: bool,
+    memory: memory::Pane,
+}
+
+/// The user's memory folder (`docs/memory.md`).
+fn memory_dir() -> PathBuf {
+    ailfred_core::memory::dir(&crate::history::app_dir_now())
 }
 
 fn now() -> i64 {
@@ -109,6 +119,8 @@ impl SettingsUi {
         let local_server = settings.local_server();
         let connected_apps = settings.connected_apps(|| false);
         SettingsUi {
+            memory_on: settings.memory(),
+            memory: memory::Pane::new(memory_dir()),
             routines,
             editing: None,
             clock: now,
@@ -319,6 +331,8 @@ impl SettingsUi {
         let recorder = ShortcutRecorderState::new(settings.shortcut());
         let quick_recorder = ShortcutRecorderState::new(settings.quick_shortcut());
         SettingsUi {
+            memory_on: settings.memory(),
+            memory: memory::Pane::new(memory_dir()),
             routines: crate::routines::Shared::memory(ailfred_core::routine::Routines::seeded()),
             editing: None,
             clock: now,
@@ -405,7 +419,7 @@ pub fn view(s: &SettingsUi, cx: &mut Cx<SettingsUi>) -> El {
         model_section = model_section.child(text(s.status.clone()).key("status").font(k.ty.small).color(k.c.text_weak));
     }
     // Two columns, so it fits a 900-point screen: what the user sets up (shortcuts, folder,
-    // model, routines), and what the Mac and the model may do.
+    // model, memory, routines), and what the Mac and the model may do.
     let left = col()
         .key("left")
         .w(COLUMN)
@@ -413,6 +427,7 @@ pub fn view(s: &SettingsUi, cx: &mut Cx<SettingsUi>) -> El {
         .child(shortcuts)
         .child(col().gap(8.0).child(label("Save screenshots to")).child(folder))
         .child(model_section)
+        .child(memory::switch(s, k))
         .child(routines::section(s, k, label("Routines")));
     let mut right = col().key("right").w(COLUMN).gap(18.0);
     if let Some(allowed) = s.screen_recording {
@@ -445,11 +460,17 @@ pub fn view(s: &SettingsUi, cx: &mut Cx<SettingsUi>) -> El {
         .on_window_focus(|s: &mut SettingsUi, focused, _| {
             if focused {
                 s.check_permissions();
+                // Back from editing the memory in Finder's folder: as it is now.
+                if s.memory.open {
+                    s.memory.read();
+                }
             }
         })
         .child(match &s.editing {
             // The routine editor takes the window while it's open.
             Some(editor) => routines::editor(s, editor, k),
+            // So does the memory page.
+            None if s.memory.open => memory::page(s, k),
             None => row().w_full().items_start().gap(COLUMN_GAP).child(left).child(right),
         });
     if let Some(error) = &s.error {
@@ -970,6 +991,171 @@ mod tests {
         inside(&rt);
         let low = shown(&rt).iter().filter(|e| e.key.is_some() || !e.role.is_empty()).filter(|e| e.rect[3] < SIZE.1 - 1.0).map(|e| e.rect[1] + e.rect[3]).fold(0.0, f32::max);
         assert!(low + 24.0 <= SIZE.1, "the lowest ends at {low}");
+    }
+
+    // Memory.
+
+    use ailfred_core::memory as core_memory;
+    use std::path::Path;
+
+    /// Settings with its memory in a fresh folder of its own (not made yet).
+    fn memory_ui(name: &str) -> (SettingsUi, PathBuf) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let root = std::env::temp_dir().join(format!("ailfred-settings-memory-{}-{name}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = root.join("memory");
+        let mut s = ui();
+        s.memory = memory::Pane::new(dir.clone());
+        (s, dir)
+    }
+
+    fn texts(rt: &Runtime<SettingsUi>) -> Vec<String> {
+        shown(rt).into_iter().filter_map(|e| e.text).collect()
+    }
+
+    fn buttons(rt: &Runtime<SettingsUi>, label: &str) -> usize {
+        shown(rt).iter().filter(|e| e.role == "button" && e.label.as_deref() == Some(label)).count()
+    }
+
+    /// The lowest control or keyed element ends inside the window, its padding under it.
+    fn fits(rt: &Runtime<SettingsUi>) {
+        inside(rt);
+        let low = shown(rt).iter().filter(|e| e.key.is_some() || !e.role.is_empty()).filter(|e| e.rect[3] < SIZE.1 - 1.0).map(|e| e.rect[1] + e.rect[3]).fold(0.0, f32::max);
+        assert!(low + 24.0 <= SIZE.1, "the lowest ends at {low}");
+    }
+
+    #[test]
+    fn remembering_is_on_and_switching_it_off_keeps_it_for_the_next_message() {
+        let _turn = crate::settings::MEMORY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = frames(ui());
+        assert!(shown(&rt).iter().any(|e| e.role == "checkbox" && e.label.as_deref() == Some(memory::SWITCH_LABEL)), "the switch is in Settings");
+        assert!(button(&rt, "What it remembers…"), "and the way to what it remembers");
+        fits(&rt);
+        let mut s = ui();
+        assert!(s.memory_on, "on by default");
+        s.toggle_memory();
+        assert!(!s.memory_on && !s.settings.memory() && !crate::settings::memory_now(), "off, kept, and the next message sees it");
+        s.toggle_memory();
+        assert!(s.memory_on && s.settings.memory() && crate::settings::memory_now());
+    }
+
+    #[test]
+    fn the_memory_page_lists_each_fact_under_its_topic_with_its_source_and_date_then_the_topic_files_and_the_size() {
+        let (mut s, dir) = memory_ui("list");
+        core_memory::remember(&dir, "people", "Lina is in Year 3", None, "2026-11-28").unwrap();
+        core_memory::remember(&dir, "people", "Sam is Lina's teacher", None, "2026-11-27").unwrap();
+        core_memory::remember(&dir, "dates", "Parents' evening is on 4 December", Some("from Gmail"), "2026-11-28").unwrap();
+        std::fs::create_dir_all(dir.join(core_memory::TOPICS)).unwrap();
+        std::fs::write(dir.join("topics/work.md"), "- Retro on Fridays (you said, 2026-11-01)\n- Demo on Mondays (you said, 2026-11-01)\n").unwrap();
+        s.open_memory();
+        let rt = frames(s);
+        let all = texts(&rt);
+        let at = |t: &str| all.iter().position(|x| x == t).unwrap_or_else(|| panic!("{t:?} isn't shown: {all:?}"));
+        assert!(at("People") < at("Lina is in Year 3") && at("Lina is in Year 3") < at("Sam is Lina's teacher") && at("Sam is Lina's teacher") < at("Dates"), "{all:?}");
+        assert!(at("you said, 2026-11-28") > at("Lina is in Year 3") && at("from Gmail, 2026-11-28") > at("Dates"));
+        assert!(at("Topic files") < at("work: 2 facts"));
+        let bytes = std::fs::metadata(dir.join(core_memory::SUMMARY)).unwrap().len() as usize;
+        assert_eq!(at(&memory::size_line(bytes)), at(&format!("{:.1} KB of 8 KB", bytes as f64 / 1024.0)));
+        assert_eq!(buttons(&rt, "Forget"), 3, "one a fact");
+        assert!(button(&rt, "Forget everything…") && button(&rt, "Open in Finder") && button(&rt, "Done"));
+        assert!(all.iter().any(|t| t.contains("Finder") && t.contains("edit")), "says it can be edited by hand");
+        assert_eq!(text_of(&rt, "memory-empty"), None);
+        fits(&rt);
+    }
+
+    #[test]
+    fn with_nothing_remembered_the_memory_page_says_how_it_fills() {
+        let (mut s, _) = memory_ui("empty");
+        s.open_memory();
+        let rt = frames(s);
+        assert_eq!(text_of(&rt, "memory-empty").as_deref(), Some(memory::EMPTY));
+        assert_eq!(text_of(&rt, "memory-size").as_deref(), Some("0 KB of 8 KB"));
+        assert_eq!(buttons(&rt, "Forget"), 0);
+        assert_eq!(memory::size_line(3174), "3.1 KB of 8 KB");
+        assert!(memory::size_line(9000).starts_with("8.8 KB of 8 KB"), "{}", memory::size_line(9000));
+    }
+
+    #[test]
+    fn forget_takes_out_that_fact_alone_and_one_changed_on_disk_takes_nothing_and_says_so() {
+        let (mut s, dir) = memory_ui("forget");
+        core_memory::remember(&dir, "people", "Lina is in Year 3", None, "2026-11-28").unwrap();
+        core_memory::remember(&dir, "people", "Lina is in Year 3 at Riverside", None, "2026-11-28").unwrap();
+        s.open_memory();
+        let mut rt = frames(s);
+        rt.update(|s, _| {
+            let line = s.memory.overview.as_ref().unwrap().topics[0].facts[0].line.clone();
+            s.forget_fact(Path::new(core_memory::SUMMARY), &line);
+            assert_eq!(s.memory.notice, None);
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(std::fs::read_to_string(dir.join(core_memory::SUMMARY)).unwrap(), "## People\n- Lina is in Year 3 at Riverside (you said, 2026-11-28)\n", "not a match: that line");
+        assert!(dir.join("MEMORY.md.bak").exists());
+        assert_eq!(buttons(&rt, "Forget"), 1, "read again");
+        // Edited by hand while the page showed it.
+        std::fs::write(dir.join(core_memory::SUMMARY), "## People\n- Lina is in Year 4 at Riverside (you said, 2026-11-28)\n").unwrap();
+        rt.update(|s, _| {
+            let line = s.memory.overview.as_ref().unwrap().topics[0].facts[0].line.clone();
+            s.forget_fact(Path::new(core_memory::SUMMARY), &line);
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(text_of(&rt, "memory-notice").is_some_and(|t| t.contains("changed")), "{:?}", text_of(&rt, "memory-notice"));
+        assert!(texts(&rt).iter().any(|t| t == "Lina is in Year 4 at Riverside"), "as it is now");
+        assert!(std::fs::read_to_string(dir.join(core_memory::SUMMARY)).unwrap().contains("Year 4"), "nothing taken out");
+    }
+
+    #[test]
+    fn forget_everything_asks_again_then_empties_every_memory_file_keeping_copies() {
+        let (mut s, dir) = memory_ui("forget-all");
+        core_memory::remember(&dir, "people", "Lina is in Year 3", None, "2026-11-28").unwrap();
+        std::fs::create_dir_all(dir.join(core_memory::TOPICS)).unwrap();
+        std::fs::write(dir.join("topics/work.md"), "- Retro on Fridays (you said, 2026-11-01)\n").unwrap();
+        s.open_memory();
+        s.ask_forget_all();
+        let mut rt = frames(s);
+        assert!(texts(&rt).iter().any(|t| t == memory::CONFIRM), "{:?}", texts(&rt));
+        assert!(button(&rt, "Cancel") && button(&rt, "Forget everything"));
+        assert!(std::fs::read_to_string(dir.join(core_memory::SUMMARY)).unwrap().contains("Lina"), "nothing yet");
+        rt.update(|s, _| s.cancel_forget_all());
+        rt.frame(1.0 / 60.0);
+        assert!(button(&rt, "Forget everything…") && !button(&rt, "Cancel"));
+        rt.update(|s, _| {
+            s.ask_forget_all();
+            s.forget_all();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(std::fs::read_to_string(dir.join(core_memory::SUMMARY)).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(dir.join("topics/work.md")).unwrap(), "");
+        assert!(dir.join("MEMORY.md.bak").exists() && dir.join("topics/work.md.bak").exists());
+        assert_eq!(buttons(&rt, "Forget"), 0);
+        assert!(text_of(&rt, "memory-notice").is_some_and(|t| t.contains(".bak")));
+    }
+
+    #[test]
+    fn open_in_finder_makes_the_memory_folder_owner_only_when_it_isnt_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut s, dir) = memory_ui("finder");
+        s.open_memory_folder();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(s.memory.opened, [dir]);
+    }
+
+    #[test]
+    fn a_long_memory_scrolls_inside_the_window_with_its_buttons_in_reach() {
+        let (mut s, dir) = memory_ui("long");
+        for i in 0..80 {
+            core_memory::remember(&dir, &format!("topic {}", i % 7), &format!("Fact number {i} about something the user said once"), None, "2026-11-28").unwrap();
+        }
+        s.memory_on = false;
+        s.open_memory();
+        s.memory.notice = Some("That fact changed in the file since it was shown, so nothing was forgotten.".into());
+        let rt = frames(s);
+        let scroll = shown(&rt).into_iter().find(|e| e.key.as_deref() == Some("memory-scroll")).expect("a scrolling list");
+        assert!(scroll.rect[1] + scroll.rect[3] <= SIZE.1 - 24.0, "{:?}", scroll.rect);
+        let actions = shown(&rt).into_iter().find(|e| e.role == "button" && e.label.as_deref() == Some("Forget everything…")).expect("Forget everything");
+        assert!(actions.rect[1] + actions.rect[3] <= SIZE.1 - 24.0, "{:?}", actions.rect);
+        assert!(text_of(&rt, "memory-off").is_some(), "says what off means");
+        inside(&rt);
     }
 
     #[test]

@@ -117,9 +117,9 @@ starts:
 ## Who writes, and where it goes
 
 - **pi** (the chat's pi): the extension `src/pi_setup/memory.js`, written byte for byte into pi's
-  extensions folder (`ailfred-memory.js`) each time pi starts. Always on for now. The folder
-  reaches it as `AILFRED_MEMORY` in pi's environment (`pi_setup::memory_tools`); without it the
-  extension does nothing. Before each run it fills the `memory` section of pi's system prompt (a
+  extensions folder (`ailfred-memory.js`) each time pi starts. The folder reaches it as
+  `AILFRED_MEMORY` in pi's environment (`pi_setup::memory_tools`), only while the switch is on
+  (below); without it the extension does nothing: no section, no tools. Before each run it fills the `memory` section of pi's system prompt (a
   section, so pi patches only it and the cached prefix stays) with how to use the memory and
   the contents above. It registers `memory_remember {topic, fact, source?}` and
   `memory_forget {query}`. The model is told to save what's stable and useful later and say so
@@ -136,10 +136,51 @@ starts:
   the memory isn't in its arguments for `ps` to show. One a crash or kill left behind is swept
   the first time a prompt file is written there after launch (any `system-prompt-*.md` not of
   this process).
-- **The user**: any editor. The format is plain enough to keep.
+- **The user**: any editor (Settings › Memory › Open in Finder), or the memory pane (below).
+  The format is plain enough to keep.
 - `ailfred_core::memory` has `remember`, `forget`, `contents` and `topic_files` in Rust, for the
-  memory pane to come and for the tests the two writers share (the extension's writes must be
-  the bytes the core writes).
+  tests the two writers share (the extension's writes must be the bytes the core writes), and
+  `overview`, `forget_line` and `forget_all` for the pane.
+
+## The switch
+
+Settings › **Remember what I tell you** (`settings::memory`, key `memory` in `prefs.json`), on
+until switched off; nothing saved, or anything but `false`, is on. Off:
+
+- no model gets any of the memory: `model::system_prompt` (the Claude API, Claude Code) gives
+  the prompt alone, and pi starts without `AILFRED_MEMORY` (taken out of its environment even
+  if Ailfred's own has it), so its extension adds no section and registers no tools;
+- the files stay on disk as they are: nothing is read, written or deleted.
+
+It takes effect from the next message. Claude reads the switch as each message is sent
+(`settings::memory_now`). pi reads its environment as it starts, so switching it marks a running
+pi stale and it starts again for the next message (`Host::set_memory`), as the computer-control
+and connected-apps switches do; a reply streaming finishes as it began.
+
+## The pane
+
+Settings › **What it remembers…**, beside the switch, opens the memory page in place of
+Settings' columns (Done goes back), whether the switch is on or off:
+
+- `MEMORY.md`'s facts under their `## Topic` headings (facts before any heading under "No
+  topic"; headings without facts left out), each with its own words, its source and date, and
+  **Forget**; then the topic files with how many facts (bullets) each has. It scrolls when long.
+- `MEMORY.md`'s size against what reaches a model ("3.1 KB of 8 KB"), and an empty state when
+  there's no fact and no topic file.
+- **Forget** takes out exactly the line shown (`memory::forget_line`: the first line equal to it,
+  with the same `.bak` copy and atomic write as a forget; a file it can't read is refused). A
+  line that changed on disk since it was shown takes nothing out: the page says so and shows the
+  memory as it is now.
+- **Forget everything…** asks again ("Forget everything — this can't be undone in Ailfred",
+  Cancel or Forget everything), then empties `MEMORY.md` and every topic file
+  (`memory::forget_all`), each kept as it was in its `.bak` (an empty one is left alone; nothing
+  is written if any can't be read). The `.bak` copies are the only way back, until the next
+  forget replaces them.
+- **Open in Finder** opens the folder (made, 0700, when it isn't there yet), for the user to
+  edit the Markdown themselves.
+
+The files are read again each time the page opens and after each change; there's no watcher, so
+an edit made elsewhere while the page is open shows once it opens again.
 
 ## The guard
 
@@ -169,8 +210,6 @@ the user's name (`docs/connected-apps.md`):
 
 ## Not done yet
 
-- A memory pane in Settings to read and edit it, and a switch to turn the memory off (it is
-  always on in pi for now).
 - A reflection routine that goes over recent conversations and tidies the memory (merges,
   moves longer notes to topic files, drops what's stale).
 - Saving from the Claude paths (they have no tools).

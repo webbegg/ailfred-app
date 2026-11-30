@@ -1016,6 +1016,16 @@ impl Host {
         eprintln!("Ailfred: connected apps {}", if now { "on" } else { "off" });
     }
 
+    /// Settings' memory switch: Claude reads it as each message is sent; pi reads the memory
+    /// folder from its environment as it starts (`pi_setup::memory_tools`), so a pi already
+    /// running starts again for the next message, with the memory or without it.
+    pub fn set_memory(&mut self, on: bool) {
+        if self.pi.is_some() {
+            self.pi_stale = true;
+        }
+        eprintln!("Ailfred: memory {}", if on { "on" } else { "off" });
+    }
+
     /// Settings' Sign in…: pi's sign-in to Composio, off the main thread (it waits for the
     /// browser); Settings hears how it went.
     pub fn sign_in_to_connected_apps(&mut self) {

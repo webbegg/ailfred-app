@@ -1,6 +1,6 @@
 //! The user's memory in Ailfred's pi: an extension (`memory.js`) that gives pi's model the memory
 //! before each run and the tools to change it (`memory_remember`, `memory_forget`), writing the
-//! format `ailfred_core::memory` reads (`docs/memory.md`). Always on for now.
+//! format `ailfred_core::memory` reads (`docs/memory.md`), while Settings' memory switch is on.
 
 use std::io;
 use std::path::Path;
@@ -13,9 +13,15 @@ pub(super) const EXTENSION: &str = include_str!("memory.js");
 const FILE: &str = "ailfred-memory.js";
 
 /// Names the memory folder (`folder`) to pi (`ailfred_core::memory::ENV`) and puts the extension
-/// in its extensions folder. Read when pi starts.
+/// in its extensions folder. Read when pi starts. With the memory switched off in Settings
+/// (`settings::memory_now`), the variable is taken out of pi's environment instead: the
+/// extension then gives pi no memory and no tools.
 pub fn memory_tools(command: &mut Command, layout: &Layout, folder: &Path) -> io::Result<()> {
-    command.env(ailfred_core::memory::ENV, folder);
+    if crate::settings::memory_now() {
+        command.env(ailfred_core::memory::ENV, folder);
+    } else {
+        command.env_remove(ailfred_core::memory::ENV);
+    }
     let dir = layout.agent.join("extensions");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join(FILE), EXTENSION)
@@ -154,6 +160,7 @@ process.stdout.write(JSON.stringify(out));
 
     #[test]
     fn the_memory_extension_is_in_pis_agent_folder_byte_for_byte_and_pi_is_told_the_memory_folder() {
+        let _turn = crate::settings::MEMORY_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let root = crate::pi_setup::tests::scratch("memory-install");
         let layout = Layout::under(&root.join("data"));
         let mut pi = crate::pi_setup::command(Path::new("pi"), &layout, &root, &std::ffi::OsString::new(), []);
@@ -161,6 +168,25 @@ process.stdout.write(JSON.stringify(out));
         assert_eq!(std::fs::read(layout.agent.join("extensions/ailfred-memory.js")).unwrap(), EXTENSION.as_bytes());
         let env: Vec<_> = pi.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
         assert!(env.contains(&(memory::ENV.to_owned(), Some(root.join("memory").display().to_string()))), "{env:?}");
+    }
+
+    #[test]
+    fn with_the_memory_switched_off_pi_starts_without_the_memory_folder_so_it_gets_no_memory_and_no_tools() {
+        let _turn = crate::settings::MEMORY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let root = crate::pi_setup::tests::scratch("memory-off");
+        let layout = Layout::under(&root.join("data"));
+        let mut settings = crate::settings::Settings::with(rune::prefs::Prefs::memory());
+        settings.set_memory(false);
+        let mut pi = crate::pi_setup::command(Path::new("pi"), &layout, &root, &std::ffi::OsString::new(), []);
+        let told = memory_tools(&mut pi, &layout, &root.join("memory"));
+        settings.set_memory(true);
+        told.unwrap();
+        let env: Vec<_> = pi.get_envs().map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))).collect();
+        assert!(env.contains(&(memory::ENV.to_owned(), None)), "taken out, even if Ailfred's own environment had it: {env:?}");
+        // Without it, the extension adds nothing and registers nothing.
+        let got = memory_with_node(None, &json!([run()]));
+        assert_eq!((&got["tools"], &got["sections"]), (&json!([]), &json!([null])));
+        assert!(!root.join("memory").exists(), "the files are left as they are: nothing made");
     }
 
     #[test]

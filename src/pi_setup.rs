@@ -340,7 +340,7 @@ pub fn start(pi: &Path, data: &Path, memory: &Path, real_home: &Path) -> io::Res
         if let Err(e) = computer_tools(&mut command, &layout, crate::computer::endpoint_now().as_ref()) {
             eprintln!("Ailfred: pi's computer tools couldn't be set up: {e}");
         }
-        // The memory: always on for now.
+        // The memory as Settings has it now: on, the folder and the tools; off, neither.
         if let Err(e) = memory_tools(&mut command, &layout, &memory) {
             eprintln!("Ailfred: pi's memory couldn't be set up: {e}");
         }
