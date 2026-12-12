@@ -32,7 +32,7 @@ matters about you.
   agent steps, diffs and questions with options, in a side panel or popped out to a window.
   Conversations are saved on disk and come back from the tray's **Recent** menu.
 - **Your choice of model.** Claude through the Anthropic API (the key kept in the login
-  Keychain) or through the installed Claude Code, or pi, which runs its own tools.
+  Keychain, or `ANTHROPIC_API_KEY`) or through the installed Claude Code, or pi, which runs its own tools.
 - **Memory in plain Markdown.** Short facts about you in `MEMORY.md`, given to the model as it
   answers. pi saves and forgets them with its tools; you can edit the file in any editor
   ([docs/memory.md](docs/memory.md)).
@@ -59,6 +59,11 @@ You need macOS 14 or later, [rustup](https://rustup.rs) (the pinned toolchain, R
 installs itself from `rust-toolchain.toml`), Node.js with npm (for the web view's page and the
 tests of pi's extensions), and Python 3 (used by `scripts/bundle-mac`).
 
+For replies you need one of: an Anthropic API key (in Settings, or `ANTHROPIC_API_KEY`),
+[Claude Code](https://github.com/anthropics/claude-code) installed (`claude` in `~/.local/bin`,
+Homebrew's folder or your `PATH`), or [pi](https://github.com/badlogic/pi-mono) at
+`~/.pi/agent/bin/pi` (`AILFRED_PI` points elsewhere). Ailfred installs neither.
+
 Rune is a path dependency, so it has to sit beside this repository as `../_references/rune`:
 
 ```sh
@@ -70,6 +75,9 @@ cd ailfred-app
 cargo run                      # a development build, settings under com.ailfred.dev
 AILFRED_MOCK_MODEL=1 cargo run # the same, with a mock model: no key or sign-in needed
 ```
+
+Under `cargo run` the web view window reads the page from `web/dist/`, so run
+`npm --prefix web run build` once first; until then it says the page isn't built.
 
 The commit of Rune that Ailfred was last checked with is in [docs/install.md](docs/install.md),
 with what to do when Rune moves on. The first build compiles Rune, so give it a few minutes.
@@ -86,7 +94,7 @@ The installed app (`com.ailfred`) and a `cargo run` build share the global short
 one before starting the other. Turn on Screen Recording for Ailfred when macOS asks, then quit
 and reopen it; **Settings › Permissions** shows whether it is on. `scripts/make-dmg` packs the app into a disk
 image for another Mac. Removing Ailfred and all its data is described in
-[docs/install.md](docs/install.md).
+[docs/install.md](docs/install.md). The installed app logs to `~/Library/Logs/Ailfred.log`.
 
 ## How it works
 
@@ -103,7 +111,7 @@ The words used in the code and the UI (shot, mark, reply, routine, …) are defi
 | `src/capture.rs`, `src/marks.rs`, `src/shot.rs` | The overlay: capture, marks, and the finished shot |
 | `src/quick_input.rs`, `src/chat.rs`, `src/chat_window.rs`, `src/reply_view.rs` | The quick input, the chat and how replies are drawn |
 | `src/model.rs` | Claude through the Anthropic API (`src/model/api.rs`) or Claude Code (`src/model/claude_code.rs`) |
-| `src/pi_setup.rs` | Ailfred's own pi, and the extensions it writes into it (`src/pi_setup/*.js`): the connected apps' guard, the memory |
+| `src/pi_setup.rs` | Ailfred's own pi, and the extensions it writes into it (`src/pi_setup/*.js`): the connected apps' guard, the memory, and one that sends the model only the latest screenshot while computer control is on |
 | `src/computer.rs` | Computer control: the guards, the session and the tools it serves to the model |
 | `src/server.rs` | The local server (AG-UI over HTTP on `127.0.0.1`) |
 | `src/web_view.rs` | The web view window and its bridge to the page |
