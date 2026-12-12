@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/webbegg/ailfred-app/security/advisories/new
+    about: Report it privately, not in a public issue.
+  - name: A bug in Rune
+    url: https://github.com/anomalyco/rune/issues
+    about: If it reproduces in Rune without Ailfred, report it there.

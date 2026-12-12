@@ -1,0 +1,20 @@
+name: Feature request
+description: Something you'd like Ailfred to do
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you're trying to do
+      description: What you were trying to get done (with a shot, the quick input, the chat, memory, routines, the local server, …), and where Ailfred got in the way.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help
+      description: The behaviour you have in mind. Screenshots of similar apps are welcome.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you tried instead
